@@ -1,61 +1,67 @@
+<div align="center">
+
+<img src="assets/timegem-logo.png" width="112" height="112" alt="时间宝石" />
+
 # 时间宝石 · TimeGem
 
-刚才的报错一闪就没了，或者游戏里打出了精彩操作？按 **Ctrl + Alt + F8**，就能回看刚刚过去的 10 秒。想留下来，再按 **Ctrl + S** 保存为 MP4。
+**点一下宝石，回到刚才。**
 
-**[下载 TimeGem.exe](https://github.com/Renly1994/TimeGem/releases/latest/download/TimeGem.exe)**　·　[版本说明与校验值](https://github.com/Renly1994/TimeGem/releases/latest)　·　[反馈问题](https://github.com/Renly1994/TimeGem/issues)
+Windows 桌面回录工具，最长可回看最近 10 分钟的画面和声音，按需保存为 MP4。
 
-Windows x64　·　单文件免安装　·　最长回看 10 分钟　·　支持系统声音
+[![最新版本](https://img.shields.io/github/v/release/Renly1994/TimeGem?label=最新版本&color=1F955C)](https://github.com/Renly1994/TimeGem/releases/latest) [![Windows 10 / 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0875C1)](#下载安装) [![Apache 2.0 许可](https://img.shields.io/badge/License-Apache%202.0-257A62)](LICENSE) [![Rust 与 Direct3D 11](https://img.shields.io/badge/Rust-Direct3D%2011-B66C30)](#从源码构建)
 
-<p align="center">
-  <img src="docs/dial.png" width="42%" alt="点击悬浮宝石，选择回看 10 秒、30 秒或 1 分钟">
-  <img src="docs/menu.png" width="36.4%" alt="右键菜单显示可回看时长、停止录制、保存文件夹和设置">
-</p>
+**[立即下载](https://github.com/Renly1994/TimeGem/releases/latest/download/TimeGem.exe)** · [使用指南](docs/USAGE.md) · [更新记录](https://github.com/Renly1994/TimeGem/releases) · [反馈](https://github.com/Renly1994/TimeGem/issues)
 
-## 第一次使用
+</div>
 
-1. 把 `TimeGem.exe` 放在自己有写入权限的文件夹，双击运行。选好录像保存位置，点击「开始录制」。**只有启动录制之后的画面才能回看。**
-2. 鼠标移到主屏右侧的宝石旁，单击展开时间盘。选择 10 秒、30 秒或 1 分钟。灰色的时长表示还没有录够。打开时间盘的那一刻就是片段终点，选时长时不用抢时间。
-3. 画面开始倒放。单击画面可跳过倒放，用滚轮找到想看的瞬间。点「保存」会导出选中的整段视频，点击保存提示可打开文件夹。
+报错弹窗一闪而过，没看清写了什么？只要时间宝石正在后台录制，按 **Ctrl + Alt + F8** 就能回看刚才的 10 秒。
 
-右键宝石或系统托盘图标，可以停止录制、打开设置或退出。首次设置完成后，再次打开程序会自动开始录制。开机自启默认关闭。
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/readme/replay-still.webp" />
+  <img src="docs/images/readme/replay.webp" width="100%" alt="按 Ctrl + Alt + F8 回看最近 10 秒。悬浮宝石可以贴边隐藏，鼠标靠近时重新出现。" />
+</picture>
 
-## 常用操作
+## 点开时间盘，选多久以前
 
-| 想做什么 | 操作 |
-| --- | --- |
-| 回看最近 10 秒 | `Ctrl + Alt + F8`，可在设置中更改 |
-| 找到宝石并展开时间盘 | 录制时按 `Ctrl + Alt + F9`，或单击托盘图标 |
-| 跳过倒放、暂停或继续 | 空格或单击回看画面 |
-| 后退或前进 1 秒 | 滚轮向上或向下，也可以按 `←` 或 `→` |
-| 快速定位 | 拖动进度条 |
-| 切换窗口大小 | `F` |
-| 保存整段回看 | `Ctrl + S` |
-| 关闭回看 | `Esc` 或右键 |
+录制时，单击宝石或按 **Ctrl + Alt + F9** 展开时间盘。选 **10 秒、30 秒、1 分钟、5 分钟或 10 分钟**，画面和声音会一起倒放到片段开头，再正常播放。
 
-## 录制设置
+片段的终点定在你打开时间盘的那一刻。比如，报错刚消失就点开宝石，哪怕花几秒钟才选好时长，那几秒也不会挤掉你想看的画面。
 
-- **保留时长**默认 1 分钟，也可选 5 分钟或 10 分钟。保留时间越长，占用内存越多。
-- **画质**默认标准档，最高 1080p、30 帧/秒。省电档最高 720p、20 帧/秒。画面按屏幕比例缩放。
-- **录制电脑声音**默认开启，采集电脑播放的声音。程序不直接采集麦克风。
-- **悬浮宝石**可以贴边隐藏、常驻显示或不显示。使用多块屏幕时，一次录制一块。要换屏，先停止录制，再把宝石拖到目标屏幕上，点击开始录制。
-- **远程、截屏时可见**打开后，宝石和回看窗口也可能出现在录屏里。远程桌面或虚拟显示器环境下，这个选项可能默认开启。
+## 滚一下鼠标，找到那一秒
 
-## 缓存和隐私
+![回看控制条和保存提示。空格暂停，滚轮每格调整一秒，Ctrl + S 保存。](docs/images/readme/playback.webp)
 
-时间宝石在内存中循环保留最近的画面和声音。只有点击保存或按下保存快捷键，才会把片段写入选定的文件夹。程序不会上传录像。锁屏、休眠、停止录制、退出或更改画质与保留时长都会清空当前缓存。
+单击画面跳过倒放，按空格暂停。滚轮向上退一秒，向下进一秒，也可以直接拖动进度条。按 **Ctrl + S** 就能把整段回看保存为 MP4。保存的视频按正常顺序播放，保留录下的电脑声音。
 
-**分享前请注意**，MP4 可能保留播放起点之前、解码所需的关键帧和相邻画面。部分剪辑软件能显示这些画面。如果刚才出现过密码、聊天记录等敏感内容，请按需要的时间范围重新编码导出，检查后再分享。
+## 让宝石藏在屏幕边上
 
-自动更新默认开启。程序会从本仓库的 GitHub Releases 检查并下载新版本，核对大小和 SHA-256，等下次启动或选择「重启更新」时再替换。可在设置里关闭，也可在右键菜单手动检查。
+把宝石拖到屏幕边缘，鼠标移开后只留下一点橙色余光。想让桌面完全空出来，就在「悬浮宝石」里选「不显示」，用快捷键或托盘图标唤出它。
 
-## 运行环境
+![右键宝石或托盘图标进入设置，可调整保留时长、画质、声音、快捷键和悬浮方式。](docs/images/readme/settings.webp)
 
-面向 Windows 10 / 11 x64，需要系统支持 Windows 图形捕获、Direct3D 11、媒体基础组件和 H.264 硬件编码。如果提示找不到编码器，请检查显卡驱动及系统媒体功能。是否显示录屏边框取决于 Windows 的授权和系统支持。
+- **保留时长**默认 1 分钟，可改为 5 或 10 分钟。录制时间不足时，较长的选项会显示为灰色。
+- **画质**有标准和省电两档，最高分别为 1080p 30 帧/秒、720p 20 帧/秒。
+- **录制电脑声音**默认开启。只想留画面，随时可以关闭。程序不直接采集麦克风。
 
-<details>
-<summary>从源码构建</summary>
+## 下载安装
 
-安装 Rust 稳定版 MSVC 工具链、Visual Studio C++ 构建工具及 Windows SDK，确保 SDK 包含 `rc.exe` 和 `fxc.exe`。在项目根目录打开 PowerShell 并运行以下命令。
+1. 下载 **[TimeGem.exe](https://github.com/Renly1994/TimeGem/releases/latest/download/TimeGem.exe)**，放到有写入权限的文件夹，双击运行即可。单文件免安装。
+2. 第一次打开时选好录像保存位置，点击「开始录制」。**只能回看开始录制之后的内容。**
+3. 等几秒钟，按 **Ctrl + Alt + F8** 试一次。右键宝石或托盘图标，可以停止录制或退出程序。
+
+适用于 Windows 10 / 11 x64，需要系统支持屏幕捕获、Direct3D 11 和 H.264 硬件编码。程序尚未做代码签名，可在[发布页](https://github.com/Renly1994/TimeGem/releases/latest)核对 SHA-256。
+
+[第一次使用](docs/USAGE.md#第一次录制) · [全部快捷键](docs/USAGE.md#快捷键) · [多屏与常见问题](docs/USAGE.md#常见问题)
+
+## 录像保存在哪里
+
+回录内容在本机内存中循环保留，只有点「保存」或按保存快捷键时才写入所选文件夹。时间宝石不会上传录像。锁屏、休眠、停止录制或退出时会清空缓存。
+
+**分享前请留意**，为了从关键帧解码，MP4 文件里可能还包含播放起点之前的少量画面。若此前出现过密码或聊天记录，请按所需范围重新编码导出，检查后再分享。[了解缓存、隐私和更新](docs/USAGE.md#缓存与隐私)
+
+## 从源码构建
+
+安装 Visual Studio C++ 构建工具、Windows SDK 和 Rust。确认 SDK 包含 `rc.exe` 和 `fxc.exe`，然后在项目根目录运行以下命令。
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-msvc
@@ -63,10 +69,12 @@ cargo +stable-x86_64-pc-windows-msvc test --locked
 .\build.cmd
 ```
 
-生成的程序位于 `target\release\timegem.exe`。图标、宝石帧和着色器会随程序一起打包，运行时无需安装 Rust 或 FFmpeg。
+生成的程序位于 `target\release\timegem.exe`。运行时无需安装 Rust 或 FFmpeg。
 
-</details>
+## 开源与署名
 
----
+时间宝石由 **[小唐的Token（Renly1994）](https://github.com/Renly1994)** 制作，原创代码采用 [Apache License 2.0](LICENSE)。允许商用和修改。再分发时须附上许可证，保留适用的版权及[署名声明](NOTICE)，并在改动过的文件中醒目标明修改。[第三方依赖许可](THIRD_PARTY_NOTICES.txt)
 
-小唐制作。如果遇到问题，欢迎在 [Issues](https://github.com/Renly1994/TimeGem/issues) 留下系统版本、显卡型号、程序版本和复现步骤。附图前请遮住个人信息。
+如果它帮你找回了想留住的瞬间，欢迎点个 **Star**，或者在「设置 → 关于」请作者喝杯咖啡。
+
+[查看星标趋势](https://www.star-history.com/?repos=Renly1994%2FTimeGem&type=date) · [提交反馈](https://github.com/Renly1994/TimeGem/issues) · [看看小唐的另一款桌面工具「岛仔」](https://github.com/Renly1994/xiaotang-daozai)

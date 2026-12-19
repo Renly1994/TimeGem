@@ -2,6 +2,10 @@
 name = "timegem"
 version = "0.7.0"
 edition = "2021"
+authors = ["小唐的Token（Renly1994）"]
+description = "时间宝石，支持系统声音和 MP4 保存的 Windows 桌面回录工具。"
+repository = "https://github.com/Renly1994/TimeGem"
+license = "Apache-2.0"
 publish = false
 
 [dependencies]
