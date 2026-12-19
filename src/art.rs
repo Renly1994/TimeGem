@@ -1,0 +1,816 @@
+use crate::{
+    paint::{faded, Canvas, Code, Jewel, Painter, Sigil, TURN},
+    video::{Profile, SECOND},
+};
+
+pub const DURATIONS: [u32; 5] = [10, 30, 60, 300, 600];
+
+// 配色只有三种：近黑的底、象牙白的字、时间之绿。橙色留给传送门的火花。
+pub const JADE: u32 = 0x5cff8c;
+const MOSS: u32 = 0x0f4a24;
+const TEXT: u32 = 0xe9f0ea;
+const MUTED: u32 = 0x8d9a92;
+const DEAD: u32 = 0x5b665f;
+const INK: u32 = 0x050807;
+const WARM: u32 = 0xff9d5c;
+const HAIR: u32 = 0xd8ffe4;
+
+pub fn clock(t: i64) -> String {
+    let s = t.max(0) / SECOND;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+pub fn ease(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// 绘制所需的素材，各界面共用。
+#[derive(Default)]
+pub struct Kit {
+    jewel: Jewel,
+    chips: [Jewel; 2],
+    sigil: Sigil,
+}
+
+#[derive(Default)]
+pub struct Dial {
+    pub profile: Profile,
+    pub active: bool,
+    pub loading: bool,
+    pub paused: bool,
+    pub hovered: bool,
+    pub hot: i32,
+    pub open: f32,
+    pub available: i64,
+    // 宝石与法阵的转动时间（秒）。
+    pub spin: f32,
+    // 收起状态下短暂显示的提示。
+    pub note: String,
+    // 标签为避开屏幕边缘所做的水平偏移。
+    pub shift: f32,
+    // 停靠方向上屏幕边缘相对宝石的位置，(0, 0) 为没有贴边。
+    pub edge: (f32, f32),
+    // 被传送门吸走的进度：0 为完整显示，1 为只剩边缘的余烬。
+    pub tuck: f32,
+    // 火花使用的时钟（秒），与是否录制无关。
+    pub time: f32,
+}
+
+const NODE: f32 = 112.;
+impl Dial {
+    pub fn count(&self) -> usize {
+        match self.profile.seconds {
+            600 => 5,
+            300 => 4,
+            _ => 3,
+        }
+    }
+    pub fn button(&self, i: usize) -> (f32, f32) {
+        let a = ((i as f32 - (self.count() - 1) as f32 * 0.5) * 36.).to_radians();
+        (NODE * a.sin(), NODE * a.cos())
+    }
+    pub fn allowed(&self, i: usize) -> bool {
+        i < self.count() && self.available >= if i == 0 { SECOND } else { DURATIONS[i] as i64 * SECOND }
+    }
+    pub fn label(&self) -> String {
+        if !self.note.is_empty() {
+            self.note.clone()
+        } else if self.paused {
+            "锁屏中，暂停录制".into()
+        } else if self.loading {
+            "正在启动录制".into()
+        } else if self.active {
+            format!("可回看 {}", clock(self.available))
+        } else {
+            "点击开始录制".into()
+        }
+    }
+    fn shows_label(&self) -> bool {
+        self.open < 0.1 && (!self.note.is_empty() || self.hovered || self.loading)
+    }
+    pub fn hit(&self, x: f32, y: f32) -> i32 {
+        if self.open > 0.9 {
+            for i in 0..self.count() {
+                let (u, v) = self.button(i);
+                if (x - u).hypot(y - v) <= 27. {
+                    return 10 + i as i32;
+                }
+            }
+        }
+        let reach = if self.open > 0.3 {
+            72.
+        } else if self.docked() {
+            52.
+        } else {
+            34.
+        };
+        if self.open == 0. && self.tuck >= 1. {
+            // 藏起来之后只感应紧贴屏幕边的一小条，不挡住下面窗口的操作。
+            let (ex, ey) = self.edge;
+            let (along, across) = if ex != 0. { (x * ex.signum(), y) } else { (y * ey.signum(), x) };
+            return (along > SNAP - SENSE && across.abs() < 30.) as i32;
+        }
+        (x.hypot(y) < reach) as i32
+    }
+    fn docked(&self) -> bool {
+        self.edge != (0., 0.)
+    }
+}
+
+// 宝石贴边时，中心到屏幕边缘的距离；藏起来后边缘感应条的宽度。
+pub const SNAP: f32 = 36.;
+const SENSE: f32 = 12.;
+
+fn chance(n: u32) -> f32 {
+    let mut x = n.wrapping_mul(0x9e37_79b1) ^ 0x5bd1_e995;
+    x = (x ^ (x >> 15)).wrapping_mul(0x85eb_ca77);
+    x = (x ^ (x >> 13)).wrapping_mul(0xc2b2_ae3d);
+    ((x ^ (x >> 16)) & 0xffff) as f32 / 65535.
+}
+
+// 传送门的半径：旋开、停住、收拢。
+fn gate(tuck: f32) -> f32 {
+    let open = 1. - (1. - (tuck / 0.28).clamp(0., 1.)).powi(3);
+    40. * open * (1. - ((tuck - 0.74) / 0.26).clamp(0., 1.).powi(2))
+}
+// 门内的幽暗，以及被卷向中心的绿色碎光。
+fn abyss(p: &Painter, d: &Dial) {
+    let r = gate(d.tuck);
+    if r < 1. {
+        return;
+    }
+    p.dot(0., 0., r, faded(0x0a0503, 0.80));
+    p.glow(0., 0., r, faded(0x3a1605, 0.9));
+    let pull = ((d.tuck - 0.2) / 0.2).clamp(0., 1.) * (1. - ((d.tuck - 0.7) / 0.15).clamp(0., 1.));
+    for i in 0..26 {
+        let age = (d.time * (1.3 + chance(i * 5) * 0.9) + chance(i * 5 + 1)).fract();
+        let a = chance(i * 5 + 2) * std::f32::consts::TAU + age * age * 4.5;
+        let at = |k: f32, a: f32| (r * 0.92 * k * a.cos(), r * 0.92 * k * a.sin());
+        let ((x, y), (u, v)) = (at(1. - age, a), at((1.1 - age).min(1.), a - 0.22));
+        p.line(u, v, x, y, 1.1, faded(JADE, pull * 0.75 * (age * 5.).min(1.)));
+    }
+}
+// 门缘：明灭不定的火线，以及沿切线甩出、受重力下坠的火花。
+fn embers(p: &Painter, d: &Dial) {
+    let r = gate(d.tuck);
+    if r < 0.8 {
+        return;
+    }
+    let t = d.time;
+    p.ring(0., 0., r, 8., faded(0xff6a14, 0.14));
+    p.ring(0., 0., r, 4., faded(0xff7a1c, 0.30));
+    const N: u32 = 44;
+    let node = |i: u32| {
+        let a = (i % N) as f32 / N as f32 * std::f32::consts::TAU + t * 5.5;
+        let k = r + (chance(i % N + 400 + (t * 24.) as u32 * 53) - 0.5) * 1.5;
+        (k * a.cos(), k * a.sin())
+    };
+    for i in 0..N {
+        let ((x, y), (u, v)) = (node(i), node(i + 1));
+        let heat = 0.5 + 0.5 * (i as f32 * 0.9 + t * 13.).sin();
+        p.line(x, y, u, v, 1.4 + heat, faded(if heat > 0.55 { 0xffe0a0 } else { 0xff9a3a }, 0.75 + 0.25 * heat));
+    }
+    for i in 0..120u32 {
+        let life = 0.22 + chance(i * 7) * 0.38;
+        let cycle = t / life + chance(i * 7 + 1);
+        let (lap, age) = (cycle as u32, cycle.fract());
+        let seed = i * 131 + lap * 977;
+        let a = chance(seed) * std::f32::consts::TAU + (t - age * life) * 5.5;
+        let (dx, dy) = (a.cos(), a.sin());
+        let reach = (22. + 75. * chance(seed + 1).powi(2)) * (r / 40.).max(0.35);
+        let out = chance(seed + 2) * 0.8 - 0.1;
+        let (vx, vy) = ((-dy + dx * out) * reach, (dx + dy * out) * reach);
+        let s = age * life;
+        let (x, y) = (dx * r + vx * s, dy * r + vy * s + 70. * s * s);
+        let k = 0.035 + 0.03 * (1. - age);
+        let tone = if age < 0.25 { 0xffe9b8 } else if age < 0.6 { 0xffa040 } else { 0xd0480e };
+        p.line(x - vx * k, y - (vy + 140. * s) * k, x, y, 1.5 - 0.7 * age, faded(tone, 1. - age * age));
+    }
+}
+// 门关上之后留在屏幕边的一点余烬，提示宝石藏在这里。
+fn remnant(p: &Painter, d: &Dial) {
+    let a = ((d.tuck - 0.86) / 0.14).clamp(0., 1.);
+    if a < 0.01 || !d.docked() {
+        return;
+    }
+    let (ex, ey) = d.edge;
+    let (x, y) = (ex - ex.signum() * 1.5 * (ex != 0.) as i32 as f32, ey - ey.signum() * 1.5 * (ey != 0.) as i32 as f32);
+    let (u, v) = if ex != 0. { (0., 1.) } else { (1., 0.) };
+    p.glow(x, y, 15., faded(0xff7a1c, a * 0.55));
+    p.line(x - u * 11., y - v * 11., x + u * 11., y + v * 11., 2.2, faded(0xff9a3a, a * 0.9));
+    p.line(x - u * 5., y - v * 5., x + u * 5., y + v * 5., 1.6, faded(0xffedc4, a));
+}
+
+// 画布在展开与收起时的尺寸。宝石中心位于 (0, 0)。
+pub const OPEN_EXTENT: (f32, f32, f32) = (166., 162., 190.);
+pub fn extent(d: &Dial) -> (f32, f32, f32) {
+    if d.open > 0. {
+        OPEN_EXTENT
+    } else {
+        ((label_width(&d.label()) * 0.5 + d.shift.abs() + 12.).max(66.), 62., 84.)
+    }
+}
+pub fn label_width(s: &str) -> f32 {
+    26. + s.chars().map(|c| if c.is_ascii() { 6.8 } else { 12.2 }).sum::<f32>()
+}
+
+pub fn charm(canvas: &mut Canvas, kit: &mut Kit, d: &Dial, scale: f32) {
+    let t = ease(d.open);
+    let (half, top, bottom) = extent(d);
+    let w = (half * scale).ceil() as i32 * 2;
+    let h = ((top + bottom) * scale).ceil() as i32;
+    let at = (w as f32 * 0.5, top * scale);
+    canvas.paint(w, h, at, scale, |p| {
+        if t > 0.01 {
+            // 墨色薄雾托底，法阵在白色窗口上也看得清。
+            p.glow(0., 0., 162., faded(INK, t));
+            p.dot(0., 0., 133. * (0.6 + 0.4 * t), faded(INK, 0.88 * t));
+        }
+    });
+    if t > 0.01 {
+        // 展开时法阵急转，随后减速漂移。
+        let s = d.spin;
+        let wind = (1. - t) * 2.4;
+        let r = 130. * (0.55 + 0.45 * t) * scale;
+        let spin = [s * 0.16 - wind, -s * 0.10 + wind, s * 0.22 - wind];
+        kit.sigil.draw(canvas, at, r, spin, t * 0.95, [0, 0, w, h], 0.);
+    }
+    canvas.over(at, scale, |p| {
+        if d.docked() && d.open == 0. {
+            // 几乎透明的感应区，鼠标贴到屏幕边也能唤出宝石。
+            if d.tuck < 1. {
+                p.dot(0., 0., 52., 0x02000000);
+            } else {
+                let (x, y) = (d.edge.0 - d.edge.0.signum() * SENSE * 0.5, d.edge.1 - d.edge.1.signum() * SENSE * 0.5);
+                let (w, h) = if d.edge.0 != 0. { (SENSE, 60.) } else { (60., SENSE) };
+                let (x, y) = if d.edge.0 != 0. { (x, 0.) } else { (0., y) };
+                p.fill_round(x - w * 0.5, y - h * 0.5, w, h, 2., 0x02000000);
+            }
+        }
+        abyss(p, d);
+        // 吸入：先微微一颤，随后加速旋转、拉长、缩向门心。
+        let sunk = ((d.tuck - 0.22) / 0.50).clamp(0., 1.);
+        let size = 1. - sunk.powf(1.8);
+        let aura = (1. - d.tuck * 2.5).clamp(0., 1.);
+        choices(p, d, t);
+        let lit = d.active || d.loading;
+        let beat = 0.5 + 0.5 * (d.spin * 1.6).sin();
+        let r = 38. + if d.hovered { 2. * (1. - t) } else { 0. } + t * 6.;
+        p.glow(1., 5., 34., faded(0, 0.30 * aura));
+        if lit {
+            let a = 0.20 + 0.10 * beat + if d.hovered { 0.12 } else { 0. };
+            p.glow(0., 0., 44. + t * 10., faded(0x1fdc5c, a * aura));
+        }
+        let frame = (d.spin / 11. * TURN as f32) as usize;
+        if size > 0.02 {
+            p.turned(0., 0., sunk * sunk * 420., size * (1. - 0.45 * sunk), size * (1. + 0.35 * sunk), |p| {
+                kit.jewel.draw(p, frame, lit, 0., 0., r);
+            });
+        }
+        // 两枚崩落的残片浮在主体两侧，随时间轻轻起伏。
+        for (i, (x, y, f, grain)) in [(23., -9., 30usize, 9.), (-19., 14., 70, 6.5)].into_iter().enumerate() {
+            let a = d.spin * (0.8 - i as f32 * 0.2) + i as f32 * 2.4;
+            let (x, y) = (x + a.cos() * 1.2, y + a.sin() * 2.6);
+            // 残片更轻，先一步沿螺旋线被卷进去。
+            let k = ((d.tuck - 0.14 - i as f32 * 0.05) / 0.42).clamp(0., 1.);
+            let (sin, cos) = (k * k * 5.).sin_cos();
+            let keep = 1. - k * k;
+            if keep > 0.03 {
+                kit.chips[i].draw(p, f, lit, (x * cos - y * sin) * keep, (x * sin + y * cos) * keep, grain * keep);
+            }
+        }
+        embers(p, d);
+        if d.open == 0. {
+            remnant(p, d);
+        }
+        if d.shows_label() {
+            let label = d.label();
+            let width = label_width(&label);
+            p.plate(d.shift - width * 0.5, 44., width, 26., 13., 1.);
+            p.text(&label, d.shift, 57., 12., faded(TEXT, 1.), false);
+        }
+    });
+}
+
+fn choices(p: &Painter, d: &Dial, t: f32) {
+    if !d.active || d.open < 0.2 {
+        return;
+    }
+    for (i, &n) in DURATIONS.iter().enumerate().take(d.count()) {
+        let f = ((d.open - 0.25 - i as f32 * 0.07) * 2.6).clamp(0., 1.);
+        let (x, y) = d.button(i);
+        let (x, y) = (x * (0.6 + 0.4 * t), y * (0.6 + 0.4 * t));
+        let can = d.allowed(i);
+        let hot = can && d.hot == 10 + i as i32;
+        let r = if hot { 27. } else { 25. } * (0.6 + 0.4 * f);
+        if hot {
+            p.glow(x, y, r + 20., faded(0x2bf070, f * 0.55));
+        }
+        p.dot(x, y, r, faded(if hot { MOSS } else { 0x080d0a }, f * 0.97));
+        let edge = if hot { 1. } else if can { 0.6 } else { 0.16 };
+        p.ring(x, y, r, if hot { 1.6 } else { 1. }, faded(JADE, f * edge));
+        let n = if i == 0 && can { n.min((d.available / SECOND) as u32) } else { n };
+        let (big, unit) = if n < 60 { (n, "秒") } else { (n / 60, "分钟") };
+        p.text(&big.to_string(), x, y - 5., 17., faded(if can { TEXT } else { DEAD }, f), true);
+        p.text(unit, x, y + 11., 10., faded(if can { 0xa9d9b8 } else { DEAD }, f), false);
+    }
+    let f = ((d.open - 0.6) * 2.5).clamp(0., 1.);
+    let label = format!("选择回看多久 · 已录 {}", clock(d.available));
+    let w = label_width(&label);
+    p.fill_round(-w * 0.5, 148., w, 25., 12.5, faded(0x0b0f0d, f * 0.9));
+    p.text(&label, 0., 160., 12., faded(0xc7d4cb, f), false);
+}
+
+// ───────────── 右键菜单 ─────────────
+
+pub struct Entry {
+    // 0 为分隔线。
+    pub id: usize,
+    pub text: String,
+    pub hint: String,
+    pub enabled: bool,
+}
+impl Entry {
+    fn height(&self) -> f32 {
+        if self.id == 0 {
+            11.
+        } else {
+            ROW
+        }
+    }
+}
+pub const EDGE: f32 = 18.;
+pub const MENU_W: f32 = 252.;
+const MENU_HEAD: f32 = 66.;
+const ROW: f32 = 36.;
+
+pub fn menu_height(entries: &[Entry]) -> f32 {
+    MENU_HEAD + 12. + entries.iter().map(Entry::height).sum::<f32>()
+}
+pub fn menu_hit(entries: &[Entry], x: f32, y: f32) -> usize {
+    let mut top = EDGE + MENU_HEAD + 6.;
+    for e in entries {
+        if (top..top + e.height()).contains(&y) && (EDGE..EDGE + MENU_W).contains(&x) {
+            return if e.enabled { e.id } else { 0 };
+        }
+        top += e.height();
+    }
+    0
+}
+
+struct Crest {
+    at: (f32, f32),
+    r: f32,
+    w: f32,
+    h: f32,
+    lit: bool,
+    spin: f32,
+}
+// 面板共有的页眉：一枚宝石，身后透出半轮缓慢转动的法阵。
+fn crest(c: &mut Canvas, kit: &mut Kit, scale: f32, l: &Crest) {
+    let s = l.spin;
+    let clip = [EDGE + 1., EDGE + 1., EDGE + l.w - 1., EDGE + l.h].map(|v| (v * scale) as i32);
+    let centre = ((EDGE + l.at.0) * scale, (EDGE + l.at.1) * scale);
+    let gain = if l.lit { 0.62 } else { 0.2 };
+    kit.sigil.draw(c, centre, l.r * scale, [s * 0.15, -s * 0.1, s * 0.2], gain, clip, 12. * scale);
+    c.over((EDGE * scale, EDGE * scale), scale, |p| {
+        let (x, y) = l.at;
+        p.glow(x, y, l.r * 0.42, faded(0x07100b, 0.85));
+        if l.lit {
+            p.glow(x, y, 30., faded(0x1fdc5c, 0.35));
+        }
+        kit.jewel.draw(p, (s / 11. * TURN as f32) as usize, l.lit, x, y, 27.);
+    });
+}
+
+pub struct Look<'a> {
+    pub title: &'a str,
+    pub status: &'a str,
+    pub lit: bool,
+    pub spin: f32,
+}
+pub fn menu(c: &mut Canvas, kit: &mut Kit, scale: f32, entries: &[Entry], hot: usize, l: &Look) {
+    let h = menu_height(entries);
+    let size = |v: f32| ((v + 2. * EDGE) * scale).ceil() as i32;
+    let o = (EDGE * scale, EDGE * scale);
+    c.paint(size(MENU_W), size(h), o, scale, |p| p.plate(0., 0., MENU_W, h, 12., 1.));
+    crest(c, kit, scale, &Crest { at: (MENU_W - 40., 33.), r: 74., w: MENU_W, h: MENU_HEAD, lit: l.lit, spin: l.spin });
+    c.over(o, scale, |p| {
+        p.left(l.title, 18., 25., 150., 14., faded(TEXT, 1.), true);
+        p.left(l.status, 18., 45., 170., 11.5, faded(if l.lit { 0x9fe8b6 } else { MUTED }, 1.), false);
+        p.line(1., MENU_HEAD, MENU_W - 1., MENU_HEAD, 1., faded(HAIR, 0.08));
+        let mut y = MENU_HEAD + 6.;
+        for e in entries {
+            if e.id == 0 {
+                p.line(18., y + 5.5, MENU_W - 18., y + 5.5, 1., faded(HAIR, 0.08));
+            } else {
+                let mid = y + ROW * 0.5;
+                if hot == e.id {
+                    p.fill_round(6., y + 1., MENU_W - 12., ROW - 2., 8., faded(JADE, 0.11));
+                    p.fill_round(6., y + 10., 2.5, ROW - 20., 1.2, faded(JADE, 1.));
+                }
+                p.left(&e.text, 18., mid, 170., 13., faded(if e.enabled { TEXT } else { DEAD }, 1.), false);
+                p.right(&e.hint, MENU_W - 18., mid, 120., 11., faded(MUTED, 1.));
+            }
+            y += e.height();
+        }
+    });
+}
+
+// ───────────── 设置页 ─────────────
+
+pub struct Form<'a> {
+    pub folder: &'a str,
+    pub profile: Profile,
+    pub dock: u8,
+    pub login: bool,
+    pub visible: bool,
+    pub sound: bool,
+    pub update: bool,
+    pub key: &'a str,
+    pub listening: bool,
+    // 首次打开：按钮写“开始录制”；之后进入设置则是“完成”。
+    pub first: bool,
+    pub notice: &'a str,
+    pub hot: i32,
+}
+pub const FORM_W: f32 = 460.;
+pub const FORM_H: f32 = 632.;
+const FIELD: f32 = 122.;
+const SEG: (f32, f32) = (134., 302.);
+pub const BROWSE: i32 = 1;
+pub const DONE: i32 = 2;
+pub const CLOSE: i32 = 3;
+pub const LOGIN: i32 = 4;
+pub const VISIBLE: i32 = 5;
+pub const SOUND: i32 = 6;
+pub const HOTKEY: i32 = 7;
+pub const UPDATE: i32 = 8;
+pub const ABOUT: i32 = 9;
+pub const SHOP: i32 = 40;
+pub const SECONDS: i32 = 10;
+pub const QUALITY: i32 = 20;
+pub const DOCK: i32 = 30;
+// (选项组编号, 竖直中心, 名称, 选项)
+const ROWS: [(i32, f32, &str, &[&str]); 3] = [
+    (SECONDS, 208., "保留时长", &["最近 1 分钟", "5 分钟", "10 分钟"]),
+    (QUALITY, 256., "画质", &["标准 1080p", "省电 720p"]),
+    (DOCK, 304., "悬浮宝石", &["贴边隐藏", "常驻显示", "不显示"]),
+];
+
+pub fn form_hit(x: f32, y: f32) -> i32 {
+    let (x, y) = (x - EDGE, y - EDGE);
+    for (group, cy, _, options) in ROWS {
+        if (cy - 17.0..cy + 17.).contains(&y) && (SEG.0..SEG.0 + SEG.1).contains(&x) {
+            return group + ((x - SEG.0) / (SEG.1 / options.len() as f32)) as i32;
+        }
+    }
+    let inside = |l: f32, t: f32, r: f32, b: f32| (l..r).contains(&x) && (t..b).contains(&y);
+    if inside(24., FIELD, FORM_W - 24., FIELD + 42.) {
+        BROWSE
+    } else if inside(SEG.0, 335., SEG.0 + SEG.1, 369.) {
+        HOTKEY
+    } else if inside(380., 383., 440., 417.) {
+        SOUND
+    } else if inside(380., 427., 440., 461.) {
+        LOGIN
+    } else if inside(380., 471., 440., 505.) {
+        VISIBLE
+    } else if inside(380., 515., 440., 549.) {
+        UPDATE
+    } else if inside(24., 568., 114., 610.) {
+        ABOUT
+    } else if inside(124., 568., FORM_W - 24., 610.) {
+        DONE
+    } else if inside(FORM_W - 44., 8., FORM_W - 8., 44.) {
+        CLOSE
+    } else {
+        0
+    }
+}
+// 关于页与设置页同样大小，在同一个窗口里切换。
+pub fn about_hit(x: f32, y: f32) -> i32 {
+    let (x, y) = (x - EDGE, y - EDGE);
+    let inside = |l: f32, t: f32, r: f32, b: f32| (l..r).contains(&x) && (t..b).contains(&y);
+    if inside(24., 568., FORM_W - 24., 610.) {
+        ABOUT
+    } else if inside(24., 440., FORM_W - 24., 518.) {
+        SHOP
+    } else if inside(FORM_W - 44., 8., FORM_W - 8., 44.) {
+        CLOSE
+    } else {
+        0
+    }
+}
+pub fn about(c: &mut Canvas, kit: &mut Kit, pay: &mut [Code; 2], scale: f32, hot: i32, spin: f32) {
+    let size = |v: f32| ((v + 2. * EDGE) * scale).ceil() as i32;
+    let o = (EDGE * scale, EDGE * scale);
+    c.paint(size(FORM_W), size(FORM_H), o, scale, |p| p.plate(0., 0., FORM_W, FORM_H, 14., 1.));
+    crest(c, kit, scale, &Crest { at: (62., 48.), r: 116., w: FORM_W, h: 92., lit: true, spin });
+    c.over(o, scale, |p| {
+        p.left("关于时间宝石", 190., 36., 220., 18., faded(TEXT, 1.), true);
+        p.left(concat!("v", env!("CARGO_PKG_VERSION"), " · 小唐制作"), 190., 61., 250., 12., faded(MUTED, 1.), false);
+        cross(p, hot);
+        p.line(1., 92., FORM_W - 1., 92., 1., faded(HAIR, 0.08));
+
+        p.left("请小唐喝杯咖啡", 24., 124., 300., 16., faded(TEXT, 1.), true);
+        p.left("完全自愿，不影响任何功能，感谢每一份支持", 24., 149., 400., 12., faded(MUTED, 1.), false);
+        let codes = [
+            ("微信支付", 0x35c765, include_bytes!("../assets/pay_wechat.webp").as_slice()),
+            ("支付宝", 0x5aa2ff, include_bytes!("../assets/pay_alipay.webp").as_slice()),
+        ];
+        for (i, (name, tone, webp)) in codes.into_iter().enumerate() {
+            let x = 24. + 212. * i as f32;
+            p.fill_round(x, 172., 200., 200., 12., faded(0xffffff, 1.));
+            pay[i].draw(p, webp, x + 8., 180., 184.);
+            p.text(name, x + 100., 392., 13., faded(tone, 1.), true);
+        }
+
+        // 友情赞助：整张卡片都可以点。
+        let on = hot == SHOP;
+        p.fill_round(24., 440., FORM_W - 48., 78., 10., faded(0xffffff, if on { 0.08 } else { 0.05 }));
+        p.fill_round(40., 457., 44., 44., 12., faded(MOSS, 1.));
+        p.glow(62., 479., 21., faded(JADE, 0.22));
+        p.round_rect(40.5, 457.5, 43., 43., 12., 1., faded(JADE, 0.45));
+        p.text("AI", 59., 478., 18., faded(TEXT, 1.), true);
+        p.line(49., 493., 63., 493., 2., faded(JADE, 0.8));
+        p.line(68., 493., 75., 493., 2., faded(JADE, 0.8));
+        let star = [(74., 460.5), (75.5, 466.), (81., 467.5), (75.5, 469.), (74., 474.5), (72.5, 469.), (67., 467.5), (72.5, 466.)];
+        p.polygon(&star, faded(0xc9ffd9, 1.));
+        p.left("AI 会员订阅自助充值小站", 96., 469., 230., 14., faded(TEXT, 1.), true);
+        p.left("低价代充，友情赞助", 96., 492., 230., 12., faded(MUTED, 1.), false);
+        p.fill_round(FORM_W - 130., 463., 92., 32., 8., faded(0x1d6a38, if on { 1. } else { 0.7 }));
+        p.text("进入店铺 ↗", FORM_W - 84., 479., 12.5, faded(TEXT, 1.), false);
+
+        p.fill_round(24., 568., FORM_W - 48., 42., 10., faded(0xffffff, if hot == ABOUT { 0.14 } else { 0.08 }));
+        p.text("返回设置", FORM_W * 0.5, 589., 14., faded(TEXT, 1.), true);
+    });
+}
+fn cross(p: &Painter, hot: i32) {
+    let tone = faded(if hot == CLOSE { TEXT } else { MUTED }, 1.);
+    let x = FORM_W - 26.;
+    p.line(x - 5., 21., x + 5., 31., 1.4, tone);
+    p.line(x + 5., 21., x - 5., 31., 1.4, tone);
+}
+pub fn form(c: &mut Canvas, kit: &mut Kit, scale: f32, f: &Form, spin: f32) {
+    let size = |v: f32| ((v + 2. * EDGE) * scale).ceil() as i32;
+    let o = (EDGE * scale, EDGE * scale);
+    c.paint(size(FORM_W), size(FORM_H), o, scale, |p| p.plate(0., 0., FORM_W, FORM_H, 14., 1.));
+    crest(c, kit, scale, &Crest { at: (62., 48.), r: 116., w: FORM_W, h: 92., lit: true, spin });
+    c.over(o, scale, |p| {
+        let quiet = f.notice.is_empty();
+        p.left(if f.first { "先选录像保存在哪里" } else { "设置" }, 190., 36., 220., 18., faded(TEXT, 1.), true);
+        let sub = if quiet { "自动录屏只留最近一段，点保存才存到这里" } else { f.notice };
+        p.left(sub, 190., 61., 250., 12., faded(if quiet { MUTED } else { WARM }, 1.), false);
+        cross(p, f.hot);
+        p.line(1., 92., FORM_W - 1., 92., 1., faded(HAIR, 0.08));
+
+        // 保存位置是最重要的一项，单独占一整行。
+        let hot = f.hot == BROWSE;
+        p.left("保存位置", 24., 109., 200., 11.5, faded(MUTED, 1.), false);
+        p.fill_round(24., FIELD, FORM_W - 48., 42., 9., faded(0xffffff, if hot { 0.08 } else { 0.05 }));
+        p.round_rect(24.5, FIELD + 0.5, FORM_W - 49., 41., 9., 1., faded(JADE, if hot { 0.6 } else { 0.28 }));
+        p.left(f.folder, 38., FIELD + 21., 300., 13., faded(TEXT, 1.), false);
+        p.line(350., FIELD + 11., 350., FIELD + 31., 1., faded(HAIR, 0.12));
+        p.text("更改", 393., FIELD + 21., 13., faded(JADE, if hot { 1. } else { 0.85 }), true);
+
+        for (group, cy, name, options) in ROWS {
+            p.left(name, 24., cy, 100., 13., faded(0xc4d0c8, 1.), false);
+            p.fill_round(SEG.0, cy - 17., SEG.1, 34., 9., faded(0xffffff, 0.05));
+            let chosen = match group {
+                SECONDS => [60, 300, 600].iter().position(|&n| n == f.profile.seconds).unwrap_or(0),
+                QUALITY => f.profile.eco as usize,
+                _ => [1, 0, 2].iter().position(|&n| n == f.dock).unwrap_or(0),
+            };
+            let w = SEG.1 / options.len() as f32;
+            for (i, label) in options.iter().enumerate() {
+                let x = SEG.0 + w * i as f32;
+                if i == chosen {
+                    p.fill_round(x + 3., cy - 14., w - 6., 28., 7., faded(0x1d6a38, 0.9));
+                }
+                let tone = if i == chosen || f.hot == group + i as i32 { TEXT } else { MUTED };
+                p.text(label, x + w * 0.5, cy, 12., faded(tone, 1.), i == chosen);
+            }
+        }
+        // 快捷键：点一下，再按下想用的组合键。
+        let hot = f.hot == HOTKEY || f.listening;
+        p.left("回看快捷键", 24., 352., 100., 13., faded(0xc4d0c8, 1.), false);
+        p.fill_round(SEG.0, 335., SEG.1, 34., 9., faded(0xffffff, if hot { 0.08 } else { 0.05 }));
+        if f.listening {
+            p.round_rect(SEG.0 + 0.5, 335.5, SEG.1 - 1., 33., 9., 1., faded(JADE, 0.7));
+        }
+        p.left(f.key, SEG.0 + 14., 352., 210., 12.5, faded(if f.listening { JADE } else { TEXT }, 1.), !f.listening);
+        p.right(if f.listening { "Esc 取消" } else { "点击修改" }, SEG.0 + SEG.1 - 14., 352., 70., 11.5, faded(MUTED, 1.));
+        p.left("录制电脑声音", 24., 400., 130., 13., faded(0xc4d0c8, 1.), false);
+        p.left("开机自动启动", 24., 444., 160., 13., faded(0xc4d0c8, 1.), false);
+        p.left("远程、截屏时可见", 24., 488., 130., 13., faded(0xc4d0c8, 1.), false);
+        p.left("打开后宝石也会录进视频里", 160., 488., 220., 11.5, faded(MUTED, 1.), false);
+        p.left("自动更新", 24., 532., 130., 13., faded(0xc4d0c8, 1.), false);
+        p.left(concat!("当前 v", env!("CARGO_PKG_VERSION")), 160., 532., 220., 11.5, faded(MUTED, 1.), false);
+        for (on, y) in [(f.sound, 400.), (f.login, 444.), (f.visible, 488.), (f.update, 532.)] {
+            let track = if on { faded(0x25a552, 1.) } else { faded(0xffffff, 0.13) };
+            p.fill_round(394., y - 11., 42., 22., 11., track);
+            p.dot(if on { 425. } else { 405. }, y, 8., faded(TEXT, 1.));
+        }
+
+        p.fill_round(24., 568., 90., 42., 10., faded(0xffffff, if f.hot == ABOUT { 0.14 } else { 0.08 }));
+        p.text("关于", 69., 589., 14., faded(TEXT, 1.), false);
+        p.fill_round(124., 568., FORM_W - 148., 42., 10., faded(if f.hot == DONE { 0x3bd56d } else { 0x2bb95a }, 1.));
+        p.text(if f.first { "开始录制" } else { "完成" }, 280., 589., 14., faded(0x03150a, 1.), true);
+    });
+}
+
+// ───────────── 回看控制条 ─────────────
+
+pub const BAR_W: f32 = 600.;
+pub const BAR_H: f32 = 76.;
+pub const TRACK: (f32, f32) = (120., 390.);
+const MID: f32 = 34.;
+
+pub struct Bar<'a> {
+    pub position: i64,
+    pub total: i64,
+    pub paused: bool,
+    pub rewinding: bool,
+    pub hot: i32,
+    pub tip: &'a str,
+    // 提示右侧显示“打开文件夹”。
+    pub link: bool,
+    pub alpha: f32,
+}
+pub fn bar_hit(x: f32, y: f32, tip: bool, link: bool) -> i32 {
+    if !(MID - 24.0..=MID + 24.).contains(&y) {
+        return 0;
+    }
+    match x {
+        x if (12.0..60.).contains(&x) => 1,
+        x if link && (346.0..452.).contains(&x) => 6,
+        x if !tip && (TRACK.0 - 8.0..=TRACK.1 + 8.).contains(&x) => 2,
+        x if (462.0..540.).contains(&x) => 3,
+        x if (546.0..590.).contains(&x) => 4,
+        _ => 0,
+    }
+}
+
+pub fn controls(canvas: &mut Canvas, scale: f32, b: &Bar) {
+    let a = b.alpha;
+    canvas.paint((BAR_W * scale).ceil() as i32, (BAR_H * scale).ceil() as i32, (0., 0.), scale, |p| {
+        p.plate(16., MID - 25., BAR_W - 32., 50., 14., a);
+        let lit = |id: i32| faded(if b.hot == id { JADE } else { TEXT }, a);
+        if b.rewinding {
+            for x in [30., 39.] {
+                p.polygon(&[(x + 8., MID - 6.5), (x, MID), (x + 8., MID + 6.5)], faded(JADE, a));
+            }
+        } else if b.paused {
+            p.polygon(&[(33., MID - 8.), (46., MID), (33., MID + 8.)], lit(1));
+        } else {
+            for x in [35., 43.] {
+                p.line(x, MID - 6., x, MID + 6., 3., lit(1));
+            }
+        }
+        if b.tip.is_empty() {
+            p.text(&clock(b.position), 88., MID, 13., faded(TEXT, a), false);
+            p.text(&clock(b.total), 424., MID, 13., faded(MUTED, a), false);
+            let (x0, x1) = TRACK;
+            let x = x0 + (x1 - x0) * (b.position as f32 / b.total.max(1) as f32).clamp(0., 1.);
+            p.line(x0, MID, x1, MID, 3., faded(0xffffff, a * 0.14));
+            if x > x0 {
+                p.line(x0, MID, x, MID, 3., faded(0x35c765, a));
+            }
+            let d = if b.hot == 2 { 9. } else { 7.5 };
+            p.glow(x, MID, d * 2.4, faded(JADE, a * 0.45));
+            // 游标是一小片竖直的晶体。
+            let tips = [(x, MID - d), (x + d * 0.55, MID - 1.5), (x, MID + d), (x - d * 0.55, MID - 1.5)];
+            p.polygon(&tips, faded(0xc9ffd9, a));
+            p.polygon(&tips[..3], faded(0x43d977, a));
+        } else {
+            p.left(b.tip, 72., MID, if b.link { 270. } else { 380. }, 13., faded(TEXT, a), false);
+            if b.link {
+                p.text("打开文件夹", 400., MID, 13., faded(JADE, if b.hot == 6 { a } else { a * 0.8 }), true);
+            }
+        }
+        p.fill_round(466., MID - 16., 70., 32., 9., faded(if b.hot == 3 { 0x3bd56d } else { 0x2bb95a }, a));
+        p.text("保存", 501., MID, 13., faded(0x03150a, a), true);
+        let tone = faded(if b.hot == 4 { WARM } else { MUTED }, a);
+        p.line(556., MID - 5., 566., MID + 5., 1.5, tone);
+        p.line(566., MID - 5., 556., MID + 5., 1.5, tone);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn targets_follow_the_open_dial() {
+        let mut d = Dial { active: true, open: 1., available: 60 * SECOND, ..Default::default() };
+        for seconds in [60, 300, 600] {
+            d.profile.seconds = seconds;
+            for i in 0..d.count() {
+                let (x, y) = d.button(i);
+                assert_eq!(d.hit(x, y), 10 + i as i32);
+                assert_eq!(d.allowed(i), i < 3);
+            }
+        }
+    }
+    #[test]
+    fn hidden_gem_only_senses_the_screen_edge() {
+        let d = Dial { edge: (-SNAP, 0.), tuck: 1., ..Default::default() };
+        assert_eq!(d.hit(-SNAP + 1., 0.), 1);
+        assert_eq!(d.hit(0., 0.), 0);
+        let top = Dial { edge: (0., -SNAP), tuck: 1., ..Default::default() };
+        assert_eq!(top.hit(10., -SNAP + 2.), 1);
+        assert_eq!(top.hit(10., 0.), 0);
+    }
+    #[test]
+    fn gate_is_closed_at_both_ends() {
+        assert!(gate(0.) < 0.01 && gate(1.) < 0.01 && gate(0.5) > 39.);
+    }
+    #[test]
+    fn bar_regions_do_not_overlap() {
+        for (x, id) in [(39., 1), (260., 2), (500., 3), (561., 4)] {
+            assert_eq!(bar_hit(x, MID, false, false), id);
+        }
+        assert_eq!(bar_hit(400., MID, true, true), 6);
+        assert_eq!(bar_hit(200., MID, true, false), 0);
+        assert_eq!(bar_hit(561., 72., false, false), 0);
+    }
+    #[test]
+    fn form_targets_match_the_drawing() {
+        let at = |x: f32, y: f32| form_hit(x + EDGE, y + EDGE);
+        assert_eq!(at(393., FIELD + 21.), BROWSE);
+        assert_eq!(at(230., 589.), DONE);
+        assert_eq!(at(69., 589.), ABOUT);
+        let page = |x: f32, y: f32| about_hit(x + EDGE, y + EDGE);
+        assert_eq!([page(69., 589.), page(300., 589.), page(230., 490.), page(120., 270.)], [ABOUT, ABOUT, SHOP, 0]);
+        assert_eq!(page(FORM_W - 26., 26.), CLOSE);
+        assert_eq!(at(415., 532.), UPDATE);
+        assert_eq!(at(200., 352.), HOTKEY);
+        assert_eq!(at(415., 400.), SOUND);
+        assert_eq!(at(415., 444.), LOGIN);
+        assert_eq!(at(415., 488.), VISIBLE);
+        for (group, y, _, options) in ROWS {
+            for i in 0..options.len() {
+                let w = SEG.1 / options.len() as f32;
+                assert_eq!(at(SEG.0 + w * (i as f32 + 0.5), y), group + i as i32);
+            }
+        }
+    }
+    // 生成各状态预览图：cargo test preview -- --ignored
+    #[test]
+    #[ignore]
+    fn preview() {
+        let dir = std::env::var("TIMEGEM_PREVIEW").unwrap_or_else(|_| ".".into());
+        let _engine = crate::paint::Engine::new().unwrap();
+        let mut kit = Kit::default();
+        let mut c = Canvas::default();
+        let mut d = Dial { active: true, available: 47 * SECOND, hovered: true, spin: 2., ..Default::default() };
+        charm(&mut c, &mut kit, &d, 2.);
+        c.bmp(&format!("{dir}/orb_on.bmp"));
+        d.active = false;
+        charm(&mut c, &mut kit, &d, 2.);
+        c.bmp(&format!("{dir}/orb_off.bmp"));
+        d.active = true;
+        d.hot = 10;
+        for (name, open, seconds) in [("dial_mid", 0.5, 60), ("dial", 1., 60), ("dial5", 1., 600)] {
+            d.open = open;
+            d.profile.seconds = seconds;
+            charm(&mut c, &mut kit, &d, 2.);
+            c.bmp(&format!("{dir}/{name}.bmp"));
+        }
+        (d.open, d.edge) = (0., (SNAP, 0.));
+        for tuck in [0.1, 0.25, 0.4, 0.52, 0.62, 0.72, 0.85, 1.] {
+            (d.tuck, d.time, d.hovered) = (tuck, 3. + tuck, false);
+            charm(&mut c, &mut kit, &d, 2.);
+            c.bmp(&format!("{dir}/tuck_{tuck:.2}.bmp"));
+        }
+        let entries = crate::panel::entries(true, true, "Ctrl + Alt + F8");
+        let look = Look { title: "时间宝石", status: "正在录制 · 可回看 00:47", lit: true, spin: 2. };
+        menu(&mut c, &mut kit, 2., &entries, entries[0].id, &look);
+        c.bmp(&format!("{dir}/menu.bmp"));
+        let folder = r"D:\Videos\时间宝石";
+        let f =
+            Form { folder, profile: Profile::default(), dock: 1, login: false, visible: true, sound: true, update: true, key: "Ctrl + Alt + F8", listening: false, first: true, notice: "", hot: DONE };
+        form(&mut c, &mut kit, 2., &f, 2.);
+        c.bmp(&format!("{dir}/form.bmp"));
+        for (scale, name) in [(1., "about1"), (1.25, "about"), (2., "about2")] {
+            about(&mut c, &mut kit, &mut Default::default(), scale, 0, 2.);
+            c.bmp(&format!("{dir}/{name}.bmp"));
+        }
+        let mut bar = Bar {
+            position: 12 * SECOND,
+            total: 30 * SECOND,
+            paused: false,
+            rewinding: false,
+            hot: 2,
+            tip: "",
+            link: false,
+            alpha: 1.,
+        };
+        controls(&mut c, 2., &bar);
+        c.bmp(&format!("{dir}/bar.bmp"));
+        bar.tip = r"已保存到 D:\Videos\时间宝石";
+        bar.link = true;
+        controls(&mut c, 2., &bar);
+        c.bmp(&format!("{dir}/bar_saved.bmp"));
+    }
+}

@@ -1,0 +1,6 @@
+/target/
+/assets/gem[0-9][0-9].webp
+*.exe
+*.pdb
+*.zip
+__pycache__/
