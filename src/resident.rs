@@ -20,6 +20,7 @@ const OPTIONS: PCWSTR =
 const PROFILE: PCWSTR = w!("Resident");
 const FOLDER: PCWSTR = w!("Folder");
 const HOTKEY: PCWSTR = w!("Hotkey");
+const DIRECT_SAVE: PCWSTR = w!("DirectSave");
 const SOUND: PCWSTR = w!("Sound");
 const UPDATE: PCWSTR = w!("Update");
 const STAGED: PCWSTR = w!("Staged");
@@ -180,12 +181,18 @@ fn virtual_adapter(id: &[u16]) -> bool {
 pub fn visible() -> bool {
     read(OPTIONS, VISIBLE).map_or_else(remote, |v| v == "1")
 }
-// 一键回看的快捷键。
+// 回看和直存共用同一个快捷键。
 pub fn hotkey() -> Hotkey {
     read(OPTIONS, HOTKEY).and_then(|s| Hotkey::decode(&s)).unwrap_or_default()
 }
 pub fn set_hotkey(key: Hotkey) -> io::Result<()> {
     write(OPTIONS, HOTKEY, &key.encode())
+}
+pub fn direct_save() -> bool {
+    read(OPTIONS, DIRECT_SAVE).as_deref() == Some("1")
+}
+pub fn set_direct_save(on: bool) -> io::Result<()> {
+    write(OPTIONS, DIRECT_SAVE, if on { "1" } else { "0" })
 }
 // 是否录制电脑播放的声音，默认录制。
 pub fn sound() -> bool {
@@ -339,6 +346,14 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_save_is_opt_in() {
+        assert!(!direct_save());
+        set_direct_save(true).unwrap();
+        assert!(direct_save());
+        set_direct_save(false).unwrap();
+        assert!(!direct_save());
+    }
     #[test]
     fn setup_invalid_save_location_never_falls_back() {
         let exe = std::env::current_exe().unwrap();

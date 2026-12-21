@@ -321,6 +321,16 @@ fn choices(p: &Painter, d: &Dial, t: f32) {
     p.text(&label, 0., 160., 12., faded(0xc7d4cb, f), false);
 }
 
+pub fn save_notice(c: &mut Canvas, kit: &mut Kit, scale: f32, text: &str, warning: bool) {
+    let w = label_width(text) * 1.1 + 36.;
+    let size = |v: f32| ((v + 2. * EDGE) * scale).ceil() as i32;
+    c.paint(size(w), size(42.), (EDGE * scale, EDGE * scale), scale, |p| {
+        p.plate(0., 0., w, 42., 12., 1.);
+        kit.jewel.draw(p, 0, true, 22., 21., 18.);
+        p.left(text, 42., 21., w - 48., 13., faded(if warning { WARM } else { TEXT }, 1.), true);
+    });
+}
+
 // ───────────── 右键菜单 ─────────────
 
 pub struct Entry {
@@ -427,6 +437,7 @@ pub struct Form<'a> {
     pub visible: bool,
     pub sound: bool,
     pub update: bool,
+    pub direct_save: bool,
     pub key: &'a str,
     pub listening: bool,
     // 首次打开：按钮写“开始录制”；之后进入设置则是“完成”。
@@ -448,6 +459,7 @@ pub const HOTKEY: i32 = 7;
 pub const UPDATE: i32 = 8;
 pub const ABOUT: i32 = 9;
 pub const SHOP: i32 = 40;
+pub const DIRECT_SAVE: i32 = 41;
 pub const SECONDS: i32 = 10;
 pub const QUALITY: i32 = 20;
 pub const DOCK: i32 = 30;
@@ -456,6 +468,14 @@ const ROWS: [(i32, f32, &str, &[&str]); 3] = [
     (SECONDS, 208., "保留时长", &["最近 1 分钟", "5 分钟", "10 分钟"]),
     (QUALITY, 256., "画质", &["标准 1080p", "省电 720p"]),
     (DOCK, 304., "悬浮宝石", &["贴边隐藏", "常驻显示", "不显示"]),
+];
+
+const SWITCHES: [(i32, f32, &str); 5] = [
+    (DIRECT_SAVE, 394., "快捷键直存"),
+    (SOUND, 431., "录制电脑声音"),
+    (LOGIN, 468., "开机自动启动"),
+    (VISIBLE, 505., "远程、截屏时可见"),
+    (UPDATE, 542., "自动更新"),
 ];
 
 pub fn form_hit(x: f32, y: f32) -> i32 {
@@ -470,14 +490,8 @@ pub fn form_hit(x: f32, y: f32) -> i32 {
         BROWSE
     } else if inside(SEG.0, 335., SEG.0 + SEG.1, 369.) {
         HOTKEY
-    } else if inside(380., 383., 440., 417.) {
-        SOUND
-    } else if inside(380., 427., 440., 461.) {
-        LOGIN
-    } else if inside(380., 471., 440., 505.) {
-        VISIBLE
-    } else if inside(380., 515., 440., 549.) {
-        UPDATE
+    } else if let Some(&(id, _, _)) = SWITCHES.iter().find(|(_, y, _)| inside(380., y - 17., 440., y + 17.)) {
+        id
     } else if inside(24., 568., 114., 610.) {
         ABOUT
     } else if inside(124., 568., FORM_W - 24., 610.) {
@@ -560,7 +574,7 @@ pub fn form(c: &mut Canvas, kit: &mut Kit, scale: f32, f: &Form, spin: f32) {
     c.over(o, scale, |p| {
         let quiet = f.notice.is_empty();
         p.left(if f.first { "先选录像保存在哪里" } else { "设置" }, 190., 36., 220., 18., faded(TEXT, 1.), true);
-        let sub = if quiet { "自动录屏只留最近一段，点保存才存到这里" } else { f.notice };
+        let sub = if quiet { "回放暂存在内存中，保存后才写入文件夹" } else { f.notice };
         p.left(sub, 190., 61., 250., 12., faded(if quiet { MUTED } else { WARM }, 1.), false);
         cross(p, f.hot);
         p.line(1., 92., FORM_W - 1., 92., 1., faded(HAIR, 0.08));
@@ -594,20 +608,27 @@ pub fn form(c: &mut Canvas, kit: &mut Kit, scale: f32, f: &Form, spin: f32) {
         }
         // 快捷键：点一下，再按下想用的组合键。
         let hot = f.hot == HOTKEY || f.listening;
-        p.left("回看快捷键", 24., 352., 100., 13., faded(0xc4d0c8, 1.), false);
+        p.left(if f.direct_save { "保存快捷键" } else { "回看快捷键" }, 24., 352., 100., 13., faded(0xc4d0c8, 1.), false);
         p.fill_round(SEG.0, 335., SEG.1, 34., 9., faded(0xffffff, if hot { 0.08 } else { 0.05 }));
         if f.listening {
             p.round_rect(SEG.0 + 0.5, 335.5, SEG.1 - 1., 33., 9., 1., faded(JADE, 0.7));
         }
         p.left(f.key, SEG.0 + 14., 352., 210., 12.5, faded(if f.listening { JADE } else { TEXT }, 1.), !f.listening);
         p.right(if f.listening { "Esc 取消" } else { "点击修改" }, SEG.0 + SEG.1 - 14., 352., 70., 11.5, faded(MUTED, 1.));
-        p.left("录制电脑声音", 24., 400., 130., 13., faded(0xc4d0c8, 1.), false);
-        p.left("开机自动启动", 24., 444., 160., 13., faded(0xc4d0c8, 1.), false);
-        p.left("远程、截屏时可见", 24., 488., 130., 13., faded(0xc4d0c8, 1.), false);
-        p.left("打开后宝石也会录进视频里", 160., 488., 220., 11.5, faded(MUTED, 1.), false);
-        p.left("自动更新", 24., 532., 130., 13., faded(0xc4d0c8, 1.), false);
-        p.left(concat!("当前 v", env!("CARGO_PKG_VERSION")), 160., 532., 220., 11.5, faded(MUTED, 1.), false);
-        for (on, y) in [(f.sound, 400.), (f.login, 444.), (f.visible, 488.), (f.update, 532.)] {
+        let hint = format!("按键保存最近 {} 分钟，不打开回看", f.profile.seconds / 60);
+        for (id, y, name) in SWITCHES {
+            let (on, detail) = match id {
+                DIRECT_SAVE => (f.direct_save, hint.as_str()),
+                SOUND => (f.sound, ""),
+                LOGIN => (f.login, ""),
+                VISIBLE => (f.visible, "打开后宝石也会录进视频里"),
+                UPDATE => (f.update, concat!("当前 v", env!("CARGO_PKG_VERSION"))),
+                _ => unreachable!(),
+            };
+            p.left(name, 24., y, 130., 13., faded(0xc4d0c8, 1.), false);
+            if !detail.is_empty() {
+                p.left(detail, 160., y, 220., 11.5, faded(MUTED, 1.), false);
+            }
             let track = if on { faded(0x25a552, 1.) } else { faded(0xffffff, 0.13) };
             p.fill_round(394., y - 11., 42., 22., 11., track);
             p.dot(if on { 425. } else { 405. }, y, 8., faded(TEXT, 1.));
@@ -743,11 +764,12 @@ mod tests {
         let page = |x: f32, y: f32| about_hit(x + EDGE, y + EDGE);
         assert_eq!([page(69., 589.), page(300., 589.), page(230., 490.), page(120., 270.)], [ABOUT, ABOUT, SHOP, 0]);
         assert_eq!(page(FORM_W - 26., 26.), CLOSE);
-        assert_eq!(at(415., 532.), UPDATE);
         assert_eq!(at(200., 352.), HOTKEY);
-        assert_eq!(at(415., 400.), SOUND);
-        assert_eq!(at(415., 444.), LOGIN);
-        assert_eq!(at(415., 488.), VISIBLE);
+        assert_eq!(at(415., 394.), DIRECT_SAVE);
+        assert_eq!(at(415., 431.), SOUND);
+        assert_eq!(at(415., 468.), LOGIN);
+        assert_eq!(at(415., 505.), VISIBLE);
+        assert_eq!(at(415., 542.), UPDATE);
         for (group, y, _, options) in ROWS {
             for i in 0..options.len() {
                 let w = SEG.1 / options.len() as f32;
@@ -789,9 +811,14 @@ mod tests {
         c.bmp(&format!("{dir}/menu.bmp"));
         let folder = r"D:\Videos\时间宝石";
         let f =
-            Form { folder, profile: Profile::default(), dock: 1, login: false, visible: true, sound: true, update: true, key: "Ctrl + Alt + F8", listening: false, first: true, notice: "", hot: DONE };
+            Form { folder, profile: Profile::default(), dock: 1, login: false, visible: true, sound: true, update: true, direct_save: false, key: "Ctrl + Alt + F8", listening: false, first: true, notice: "", hot: DONE };
         form(&mut c, &mut kit, 2., &f, 2.);
         c.bmp(&format!("{dir}/form.bmp"));
+        let f = Form { direct_save: true, first: false, ..f };
+        form(&mut c, &mut kit, 2., &f, 2.);
+        c.bmp(&format!("{dir}/direct.bmp"));
+        save_notice(&mut c, &mut kit, 2., "回放已保存 · 01:00", false);
+        c.bmp(&format!("{dir}/saved.bmp"));
         for (scale, name) in [(1., "about1"), (1.25, "about"), (2., "about2")] {
             about(&mut c, &mut kit, &mut Default::default(), scale, 0, 2.);
             c.bmp(&format!("{dir}/{name}.bmp"));

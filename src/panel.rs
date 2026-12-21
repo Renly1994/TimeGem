@@ -178,6 +178,7 @@ pub struct Setup {
     visible: bool,
     sound: bool,
     update: bool,
+    direct_save: bool,
     key: Hotkey,
     // 正在等待用户按下新的快捷键。
     pub listening: bool,
@@ -212,6 +213,7 @@ impl Setup {
             visible: resident::visible(),
             sound: resident::sound(),
             update: resident::update(),
+            direct_save: resident::direct_save(),
             key: resident::hotkey(),
             listening: false,
             about: false,
@@ -256,6 +258,7 @@ impl Setup {
             visible: self.visible,
             sound: self.sound,
             update: self.update,
+            direct_save: self.direct_save,
             key: &key,
             listening: self.listening,
             first: self.first,
@@ -284,6 +287,7 @@ impl Setup {
             }
             resident::set_sound(self.sound)?;
             resident::set_hotkey(self.key)?;
+            resident::set_direct_save(self.direct_save)?;
             resident::set_update(self.update)?;
             resident::confirm_folder(folder, self.login)
         });
@@ -389,6 +393,7 @@ impl Setup {
                 }
                 art::CLOSE => return Outcome::Cancel,
                 art::VISIBLE => self.visible = !self.visible,
+                art::DIRECT_SAVE => self.direct_save = !self.direct_save,
                 art::SOUND => self.sound = !self.sound,
                 art::LOGIN => self.login = !self.login,
                 art::UPDATE => self.update = !self.update,
@@ -411,12 +416,15 @@ mod tests {
         let mut s = Setup {
             window: Window(null_mut()), canvas: Canvas::default(), settings: Settings::default(),
             folder: std::env::temp_dir(), login: true, visible: false, sound: true, update: true,
-            key: Hotkey::default(), listening: false, about: false, pay: Default::default(), first: true,
+            direct_save: false, key: Hotkey::default(), listening: false, about: false, pay: Default::default(), first: true,
             notice: String::new(), picked: Arc::default(), picking: false, scale: 1.,
             at: POINT::default(), drag: None, hot: 0, born: 0,
         };
+        unsafe { s.press(art::DIRECT_SAVE) };
+        assert!(s.direct_save);
         // 显示器句柄无效，模拟设置保存中途失败。
         assert!(matches!(s.finish(), Outcome::Stay));
+        assert!(!resident::direct_save());
         assert_eq!((resident::folder(), resident::enabled()), (None, false));
     }
 }

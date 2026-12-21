@@ -102,6 +102,8 @@ pub struct App {
     menu: Option<Menu>,
     setup: Option<Setup>,
     review: Option<Review>,
+    saving: Option<(SaveTask, i64)>,
+    toast: Option<Window>,
     recorder: Option<Recorder>,
 }
 impl App {
@@ -150,6 +152,8 @@ impl App {
             menu: None,
             setup: None,
             review: None,
+            saving: None,
+            toast: None,
             recorder: None,
         };
         a.layout(settings.point)?;
@@ -210,6 +214,7 @@ impl App {
         self.recorder = None;
         self.frozen = Clip::default();
         self.review = None;
+        self.toast = None;
         self.hotkeys(false);
         self.dial.active = false;
         self.dial.loading = false;
@@ -459,7 +464,12 @@ impl App {
             ..Default::default()
         };
         let key = if self.shortcut {
-            format!("\n{} 回看最近 10 秒", resident::hotkey().name())
+            let key = resident::hotkey().name();
+            if resident::direct_save() {
+                format!("\n{key} 保存最近 {} 分钟", self.dial.profile.seconds / 60)
+            } else {
+                format!("\n{key} 回看最近 10 秒")
+            }
         } else {
             String::new()
         };
@@ -557,6 +567,59 @@ impl App {
             KillTimer(h, 1);
         }
     }
+    unsafe fn save_notice(&mut self, text: &str, warning: bool) {
+        SetTimer(self.charm.0, 4, if self.saving.is_some() { 100 } else { 2500 }, None);
+        if self.toast.is_none() {
+            let style = OVERLAY | WS_EX_TRANSPARENT;
+            let Ok(w) = Window::new(REVIEW, style, WS_POPUP, null_mut(), RECT::default()) else { return };
+            w.shield(!resident::visible());
+            self.toast = Some(w);
+        }
+        if let Some(w) = &self.toast {
+            let mut c = Canvas::default();
+            art::save_notice(&mut c, &mut self.kit, self.scale, text, warning);
+            c.show(w.0, self.bounds.right - c.w, self.bounds.top, 255);
+            w.show();
+        }
+    }
+    unsafe fn direct_save(&mut self) {
+        if self.saving.is_some() {
+            self.save_notice("上一段还在保存，请稍后再试", true);
+            return;
+        }
+        let Some(rec) = &self.recorder else { return };
+        // 独立取按键时的快照，不改变时间盘里已选好的片段。
+        let clip = rec.snapshot(now()).tail(self.dial.profile.seconds);
+        let duration = clip.duration();
+        if duration < SECOND {
+            self.save_notice("录制不足 1 秒，请稍后再试", true);
+            return;
+        }
+        self.saving = save_clip(clip).map(|task| (task, duration));
+        if self.saving.is_some() {
+            self.save_notice("正在保存回放…", false);
+        } else {
+            self.save_notice("无法开始保存，请检查保存位置", true);
+        }
+    }
+    unsafe fn poll_save(&mut self) {
+        if self.saving.as_ref().is_some_and(|(task, _)| !task.is_finished()) {
+            return;
+        }
+        KillTimer(self.charm.0, 4);
+        let Some((task, duration)) = self.saving.take() else {
+            self.toast = None;
+            return;
+        };
+        let result = task.join();
+        if self.dial.active {
+            match result {
+                Ok(Ok(true)) => self.save_notice(&format!("回放已保存 · {}", art::clock(duration)), false),
+                Ok(Ok(false)) => self.save_notice("回放已保存，但声音编码失败", true),
+                _ => self.save_notice("保存失败，请检查目录和磁盘空间", true),
+            }
+        }
+    }
     unsafe fn play(&mut self, index: usize, immediate: bool) -> Ui<()> {
         if !self.dial.active || self.review.is_some() || index >= self.dial.count() {
             return Ok(());
@@ -633,7 +696,11 @@ impl App {
         } else {
             self.state().into()
         };
-        let hint = if self.shortcut { resident::hotkey().name() } else { String::new() };
+        let hint = if self.shortcut && !resident::direct_save() {
+            resident::hotkey().name()
+        } else {
+            String::new()
+        };
         let entries = panel::entries(!self.owner.is_null(), self.dial.active && available >= SECOND, &hint);
         self.menu = None;
         self.menu = Some(Menu::new(&mut self.kit, entries, status, self.dial.active)?);
@@ -715,6 +782,7 @@ impl App {
                     return Err(e);
                 }
             }
+            4 => self.poll_save(),
             3 if self.open => {
                 if let Some(rec) = &self.recorder {
                     if self.dial.available < 10 * SECOND
@@ -840,7 +908,13 @@ impl App {
                 self.dragged = false;
             }
             WM_RBUTTONUP => self.open_menu()?,
-            WM_HOTKEY if wp == KEY as usize => self.play(0, true)?,
+            WM_HOTKEY if wp == KEY as usize && self.shortcut => {
+                if resident::direct_save() {
+                    self.direct_save();
+                } else {
+                    self.play(0, true)?;
+                }
+            }
             WM_HOTKEY if wp == SUMMON as usize => self.summon()?,
             TRAY => match lp as u32 {
                 WM_RBUTTONUP => self.open_menu()?,
@@ -860,6 +934,9 @@ impl App {
     }
     // 菜单、设置页与回看窗口的消息。
     unsafe fn child(&mut self, w: HWND, msg: u32, wp: usize, lp: isize) -> Ui<Option<isize>> {
+        if self.toast.as_ref().is_some_and(|toast| toast.0 == w) {
+            return Ok(None);
+        }
         let ours = matches!(
             msg,
             WM_TIMER
@@ -923,7 +1000,7 @@ impl Drop for App {
         unsafe {
             let h = self.charm.0;
             self.charm.hide();
-            for id in 1..=3 {
+            for id in 1..=4 {
                 KillTimer(h, id);
             }
             self.hotkeys(false);
@@ -934,7 +1011,11 @@ impl Drop for App {
             self.menu = None;
             self.setup = None;
             self.review = None;
+            self.toast = None;
             self.recorder = None;
+            if let Some((task, _)) = self.saving.take() {
+                let _ = task.join();
+            }
         }
     }
 }

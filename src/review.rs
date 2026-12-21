@@ -8,11 +8,7 @@ use crate::{
     video::{now, Clip, SECOND},
     win::*,
 };
-use std::{
-    mem::size_of,
-    ptr::null_mut,
-    thread::{self, JoinHandle},
-};
+use std::{mem::size_of, ptr::null_mut};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows_sys::Win32::{
     Foundation::*,
@@ -124,7 +120,7 @@ pub struct Review {
     aura: f32,
     turn: f32,
     pull: f32,
-    saving: Option<JoinHandle<std::io::Result<bool>>>,
+    saving: Option<SaveTask>,
     tip: String,
     link: bool,
     expire: i64,
@@ -378,8 +374,7 @@ impl Review {
         if self.saving.is_some() {
             return;
         }
-        let clip = self.clip.clone();
-        self.saving = thread::Builder::new().name("timegem-save".into()).spawn(move || save_clip(&clip)).ok();
+        self.saving = save_clip(self.clip.clone());
         self.say(if self.saving.is_some() { "正在保存…" } else { "无法启动保存，请重试" }.into(), false, 4);
     }
     fn tick(&mut self) -> Ui<bool> {
@@ -417,7 +412,7 @@ impl Review {
             Phase::Playing => {}
         }
         let mut refresh = false;
-        if self.saving.as_ref().is_some_and(JoinHandle::is_finished) {
+        if self.saving.as_ref().is_some_and(SaveTask::is_finished) {
             if let Ok(Ok(complete)) = self.saving.take().unwrap().join() {
                 let place = folder().map(|f| f.display().to_string()).unwrap_or_default();
                 let note = if complete { "已保存到" } else { "已保存，但没有声音：" };

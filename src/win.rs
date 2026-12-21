@@ -168,15 +168,45 @@ pub fn pick_folder(owner: HWND, start: PathBuf, result: std::sync::Arc<std::sync
         PostMessageW(owner as HWND, PICKED, 0, 0);
     });
 }
-pub fn save_clip(clip: &crate::video::Clip) -> std::io::Result<bool> {
+pub type SaveTask = std::thread::JoinHandle<std::io::Result<bool>>;
+
+// 按下保存时确定目录和文件名，磁盘访问和声音编码交给后台线程。
+pub fn save_clip(clip: crate::video::Clip) -> Option<SaveTask> {
     let mut t = SYSTEMTIME::default();
     unsafe {
         GetLocalTime(&mut t);
     }
-    let folder = folder()?;
+    let folder = crate::resident::selected_folder()?;
     let name = format!(
         "回看 {:04}-{:02}-{:02} {:02}-{:02}-{:02}-{:03}.mp4",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
     );
-    crate::mp4::save(&folder.join(name), clip)
+    std::thread::Builder::new()
+        .name("timegem-save".into())
+        .spawn(move || crate::mp4::save(&folder.join(name), &clip))
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{resident, video::{Buffer, Profile, SECOND}};
+
+    #[test]
+    fn background_save_uses_selected_folder_and_reports_write_errors() {
+        let dir = std::env::temp_dir().join(format!("timegem-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        resident::confirm_folder(dir.to_str().unwrap(), false).unwrap();
+        let mut buffer = Buffer::new(Profile::default(), 64, 64);
+        let key = [0, 0, 1, 0x67, 66, 0, 30, 1, 0, 0, 1, 0x68, 6, 1, 0, 0, 1, 0x65, 9];
+        buffer.push(0, true, key.into());
+        let clip = buffer.snapshot(75 * SECOND).tail(60);
+        assert!(save_clip(clip.clone()).unwrap().join().unwrap().unwrap());
+        let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(file.extension().unwrap(), "mp4");
+        assert_eq!(&std::fs::read(&file).unwrap()[4..8], b"ftyp");
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(save_clip(clip).unwrap().join().unwrap().is_err());
+    }
 }
