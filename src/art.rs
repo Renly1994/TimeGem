@@ -1,5 +1,5 @@
 use crate::{
-    paint::{faded, Canvas, Code, Jewel, Painter, Sigil, TURN},
+    paint::{faded, Canvas, Code, Jewel, Painter, Sigil, WallImage, TURN},
     video::{Profile, SECOND},
 };
 
@@ -460,6 +460,7 @@ pub const UPDATE: i32 = 8;
 pub const ABOUT: i32 = 9;
 pub const SHOP: i32 = 40;
 pub const DIRECT_SAVE: i32 = 41;
+pub const SUPPORTERS: i32 = 42;
 pub const SECONDS: i32 = 10;
 pub const QUALITY: i32 = 20;
 pub const DOCK: i32 = 30;
@@ -508,6 +509,8 @@ pub fn about_hit(x: f32, y: f32) -> i32 {
     let inside = |l: f32, t: f32, r: f32, b: f32| (l..r).contains(&x) && (t..b).contains(&y);
     if inside(24., 568., FORM_W - 24., 610.) {
         ABOUT
+    } else if inside(FORM_W - 136., 108., FORM_W - 24., 140.) {
+        SUPPORTERS
     } else if inside(24., 440., FORM_W - 24., 518.) {
         SHOP
     } else if inside(FORM_W - 44., 8., FORM_W - 8., 44.) {
@@ -529,6 +532,7 @@ pub fn about(c: &mut Canvas, kit: &mut Kit, pay: &mut [Code; 2], scale: f32, hot
 
         p.left("请小唐喝杯咖啡", 24., 124., 300., 16., faded(TEXT, 1.), true);
         p.left("完全自愿，不影响任何功能，感谢每一份支持", 24., 149., 400., 12., faded(MUTED, 1.), false);
+        p.text("查看感谢墙 →", FORM_W - 80., 124., 13., faded(JADE, if hot == SUPPORTERS { 1. } else { 0.85 }), true);
         let codes = [
             ("微信支付", 0x35c765, include_bytes!("../assets/pay_wechat.webp").as_slice()),
             ("支付宝", 0x5aa2ff, include_bytes!("../assets/pay_alipay.webp").as_slice()),
@@ -558,6 +562,52 @@ pub fn about(c: &mut Canvas, kit: &mut Kit, pay: &mut [Code; 2], scale: f32, hot
 
         p.fill_round(24., 568., FORM_W - 48., 42., 10., faded(0xffffff, if hot == ABOUT { 0.14 } else { 0.08 }));
         p.text("返回设置", FORM_W * 0.5, 589., 14., faded(TEXT, 1.), true);
+    });
+}
+pub const WALL_W: f32 = FORM_W - 48.;
+pub const WALL_H: f32 = 480.;
+pub const PREVIOUS: i32 = 43;
+pub const NEXT: i32 = 44;
+const WALL_BUTTONS: [(i32, f32, f32, &str); 3] = [
+    (ABOUT, 24., 204., "返回关于"),
+    (PREVIOUS, 244., 92., "上一页"),
+    (NEXT, 344., 92., "下一页"),
+];
+
+pub fn wall_hit(x: f32, y: f32) -> i32 {
+    let (x, y) = (x - EDGE, y - EDGE);
+    if (568.0..610.0).contains(&y) {
+        for (id, left, width, _) in WALL_BUTTONS {
+            if (left..left + width).contains(&x) { return id; }
+        }
+    }
+    if (FORM_W - 44.0..FORM_W - 8.0).contains(&x) && (8.0..44.0).contains(&y) { CLOSE } else { 0 }
+}
+
+pub fn wall(c: &mut Canvas, scale: f32, hot: i32, image: Option<&WallImage>, scroll: f32, status: &str) {
+    let size = |v: f32| ((v + 2. * EDGE) * scale).ceil() as i32;
+    c.paint(size(FORM_W), size(FORM_H), (EDGE * scale, EDGE * scale), scale, |p| {
+        p.plate(0., 0., FORM_W, FORM_H, 14., 1.);
+        p.left("感谢墙", 24., 30., 160., 19., faded(TEXT, 1.), true);
+        p.left("小唐的几款软件共用这面墙，按累计支持排序", 24., 56., 300., 12., faded(MUTED, 1.), false);
+        p.right(status, FORM_W - 24., 56., 104., 12., faded(JADE, 0.9));
+        cross(p, hot);
+        let mut end = 0.;
+        if let Some(pic) = image {
+            pic.draw(p, 24., 78., WALL_W, WALL_H, scroll);
+            let height = pic.height(WALL_W);
+            end = (height - WALL_H).max(0.);
+            if end > 0. {
+                let ratio = WALL_H / height;
+                p.fill_round(445., 78., 3., WALL_H, 1.5, faded(HAIR, 0.1));
+                p.fill_round(445., 78. + scroll * ratio, 3., WALL_H * ratio, 1.5, faded(JADE, 0.72));
+            }
+        }
+        for (id, x, w, label) in WALL_BUTTONS {
+            let enabled = match id { PREVIOUS => scroll > 0., NEXT => scroll < end, _ => true };
+            p.fill_round(x, 568., w, 42., 10., faded(0xffffff, if enabled && hot == id { 0.14 } else { 0.07 }));
+            p.text(label, x + w * 0.5, 589., 14., faded(if enabled { TEXT } else { DEAD }, 1.), true);
+        }
     });
 }
 fn cross(p: &Painter, hot: i32) {
@@ -762,6 +812,10 @@ mod tests {
         assert_eq!(at(230., 589.), DONE);
         assert_eq!(at(69., 589.), ABOUT);
         let page = |x: f32, y: f32| about_hit(x + EDGE, y + EDGE);
+        assert_eq!(page(FORM_W - 80., 124.), SUPPORTERS);
+        let wall = |x: f32, y: f32| wall_hit(x + EDGE, y + EDGE);
+        assert_eq!([wall(120., 589.), wall(290., 589.), wall(390., 589.)], [ABOUT, PREVIOUS, NEXT]);
+        assert_eq!([wall(230., 490.), wall(434., 26.)], [0, CLOSE]);
         assert_eq!([page(69., 589.), page(300., 589.), page(230., 490.), page(120., 270.)], [ABOUT, ABOUT, SHOP, 0]);
         assert_eq!(page(FORM_W - 26., 26.), CLOSE);
         assert_eq!(at(200., 352.), HOTKEY);
@@ -819,6 +873,11 @@ mod tests {
         c.bmp(&format!("{dir}/direct.bmp"));
         save_notice(&mut c, &mut kit, 2., "回放已保存 · 01:00", false);
         c.bmp(&format!("{dir}/saved.bmp"));
+        let pic = WallImage::decode(include_bytes!("../assets/supporters.webp")).unwrap();
+        for (name, offset) in [("wall", 0.), ("wall_end", pic.height(WALL_W) - WALL_H)] {
+            wall(&mut c, 1.25, 0, Some(&pic), offset, "");
+            c.bmp(&format!("{dir}/{name}.bmp"));
+        }
         for (scale, name) in [(1., "about1"), (1.25, "about"), (2., "about2")] {
             about(&mut c, &mut kit, &mut Default::default(), scale, 0, 2.);
             c.bmp(&format!("{dir}/{name}.bmp"));

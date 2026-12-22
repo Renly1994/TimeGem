@@ -376,6 +376,44 @@ impl Jewel {
     }
 }
 
+// 只接受共用感谢墙生成器输出的静态、不透明 WebP。
+pub struct WallImage {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+impl WallImage {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut d = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
+        let (width, height) = d.dimensions();
+        if width != 1400 || !(606..=8000000 / width).contains(&height) || d.has_alpha() || d.is_animated() {
+            return None;
+        }
+        d.set_memory_limit(32 << 20);
+        let mut rgb = vec![0; d.output_buffer_size()?];
+        d.read_image(&mut rgb).ok()?;
+        let pixels = rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        Some(Self { width, height, pixels })
+    }
+    pub fn height(&self, width: f32) -> f32 {
+        self.height as f32 * width / self.width as f32
+    }
+    pub fn draw(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32, scroll: f32) {
+        let scale = w / self.width as f32;
+        let rows = ((h / scale).round() as u32).min(self.height);
+        let top = ((scroll / scale).round() as u32).min(self.height - rows);
+        let stride = self.width * 4;
+        let pixels = &self.pixels[(top * stride) as usize..];
+        unsafe {
+            let mut image = null_mut();
+            if gp::GdipCreateBitmapFromScan0(self.width as i32, rows as i32, stride as i32, PARGB, pixels.as_ptr(), &mut image) == 0 {
+                gp::GdipDrawImageRect(p.0, image.cast(), x, y, w, rows as f32 * scale);
+                gp::GdipDisposeImage(image.cast());
+            }
+        }
+    }
+}
+
 // 收款码图片，第一次显示时才解码。
 #[derive(Default)]
 pub struct Code {

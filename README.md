@@ -76,6 +76,13 @@ cargo +stable-x86_64-pc-windows-msvc test --locked
 
 时间宝石由 **[小唐的Token（Renly1994）](https://github.com/Renly1994)** 制作，原创代码采用 [Apache License 2.0](LICENSE)。允许商用和修改。再分发时须附上许可证，保留适用的版权及[署名声明](NOTICE)，并在改动过的文件中醒目标明修改。[第三方依赖许可](THIRD_PARTY_NOTICES.txt)
 
-如果它帮你找回了想留住的瞬间，欢迎点个 **Star**，或者在「设置 → 关于」请作者喝杯咖啡。
+如果它帮你找回了想留住的瞬间，欢迎点个 **Star**，或者在「设置 → 关于」请作者喝杯咖啡。点击「查看感谢墙」就能在软件里浏览完整名单。
+
+<details>
+<summary>查看小唐的共用感谢墙</summary>
+
+![感谢支持小唐的朋友们](https://renly1994.github.io/xiaotang-daozai/supporters/v1/wall.webp)
+
+</details>
 
 [查看星标趋势](https://www.star-history.com/?repos=Renly1994%2FTimeGem&type=date) · [提交反馈](https://github.com/Renly1994/TimeGem/issues) · [看看小唐的另一款桌面工具「岛仔」](https://github.com/Renly1994/xiaotang-daozai)

@@ -103,7 +103,7 @@ fn ok(result: i32) -> io::Result<()> {
     if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 // 使用系统代理设置。只允许加密连接；本机测试地址除外。
-fn get(url: &str, limit: usize, progress: impl Fn(usize)) -> io::Result<Vec<u8>> {
+pub(crate) fn get(url: &str, limit: usize, progress: impl Fn(usize)) -> io::Result<Vec<u8>> {
     let bad = || io::Error::other("更新地址无效");
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
     let secure = scheme == "https";

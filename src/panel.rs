@@ -2,7 +2,7 @@ use crate::{
     app::Settings,
     art::{self, Entry, Form, Kit, Look, EDGE},
     hotkey::{self, Hotkey},
-    paint::{Canvas, Code},
+    paint::{Canvas, Code, WallImage},
     resident, update,
     video::{now, SECOND},
     win::*,
@@ -57,6 +57,7 @@ fn renewal() -> Entry {
     Entry { id: UPDATE, text, hint, enabled }
 }
 
+const SUPPORTERS: &str = "https://renly1994.github.io/xiaotang-daozai/supporters/v1/wall.webp";
 const SHOP: &str = "https://www.16688.com.cn/shop/S431810";
 
 // 目标点所在显示器的工作区与缩放。
@@ -169,6 +170,52 @@ pub enum Outcome {
     Cancel,
     Done(Settings),
 }
+struct Wall {
+    pending: std::sync::mpsc::Receiver<(Option<WallImage>, &'static str)>,
+    image: Option<WallImage>,
+    status: &'static str,
+    scroll: f32,
+    last: Option<(i32, f32)>,
+}
+impl Wall {
+    fn open() -> Self {
+        let (tx, pending) = std::sync::mpsc::channel();
+        // 解码与下载都放在后台，离开页面即释放窗口持有的像素。
+        let _ = std::thread::Builder::new().spawn(move || {
+            let local = include_bytes!("../assets/supporters.webp");
+            if tx.send((WallImage::decode(local), "正在更新")).is_err() { return; }
+            let result = match update::get(SUPPORTERS, 2 << 20, |_| {}) {
+                Ok(bytes) if bytes == local => (None, ""),
+                Ok(bytes) => match WallImage::decode(&bytes) {
+                    Some(image) => (Some(image), ""),
+                    None => (None, "内置名单"),
+                },
+                Err(_) => (None, "内置名单"),
+            };
+            let _ = tx.send(result);
+        });
+        Self { pending, image: None, status: "加载中", scroll: 0., last: None }
+    }
+    fn scroll_by(&mut self, delta: f32) {
+        if let Some(image) = &self.image {
+            let end = (image.height(art::WALL_W) - art::WALL_H).max(0.);
+            self.scroll = (self.scroll + delta).clamp(0., end);
+        }
+    }
+    fn draw(&mut self, canvas: &mut Canvas, scale: f32, hot: i32) -> bool {
+        while let Ok((image, status)) = self.pending.try_recv() {
+            if image.is_some() { self.image = image; }
+            self.status = status;
+            self.scroll_by(0.);
+            self.last = None;
+        }
+        if self.last == Some((hot, self.scroll)) { return false; }
+        self.last = Some((hot, self.scroll));
+        art::wall(canvas, scale, hot, self.image.as_ref(), self.scroll, self.status);
+        true
+    }
+}
+
 pub struct Setup {
     pub window: Window,
     canvas: Canvas,
@@ -184,6 +231,7 @@ pub struct Setup {
     pub listening: bool,
     // 正在显示关于页，以及其中的收款码。
     about: bool,
+    wall: Option<Wall>,
     pay: [Code; 2],
     first: bool,
     notice: String,
@@ -217,6 +265,7 @@ impl Setup {
             key: resident::hotkey(),
             listening: false,
             about: false,
+            wall: None,
             pay: Default::default(),
             first,
             notice: String::new(),
@@ -243,6 +292,12 @@ impl Setup {
     fn draw(&mut self, kit: &mut Kit) {
         let t = (now() - self.born) as f32 / SECOND as f32;
         let alpha = (art::ease(t / 0.2) * 255.) as u8;
+        if let Some(wall) = &mut self.wall {
+            if wall.draw(&mut self.canvas, self.scale, self.hot) || self.drag.is_some() {
+                self.canvas.show(self.window.0, self.at.x, self.at.y, 255);
+            }
+            return;
+        }
         if self.about {
             art::about(&mut self.canvas, kit, &mut self.pay, self.scale, self.hot, t);
             self.canvas.show(self.window.0, self.at.x, self.at.y, alpha);
@@ -269,11 +324,12 @@ impl Setup {
         self.canvas.show(self.window.0, self.at.x, self.at.y, alpha);
     }
     fn hit(&self, x: f32, y: f32) -> i32 {
+        if self.wall.is_some() { return art::wall_hit(x, y); }
         if self.about { art::about_hit(x, y) } else { art::form_hit(x, y) }
     }
     // 在设置与关于之间切换；离开关于页就释放收款码图片。未点“完成”的改动保留。
     fn flip(&mut self) {
-        self.about = !self.about;
+        if self.wall.take().is_none() { self.about = !self.about; }
         self.pay = Default::default();
         self.hot = 0;
     }
@@ -309,6 +365,11 @@ impl Setup {
         let (x, y) = unpack(lp, self.scale);
         match msg {
             WM_TIMER => self.draw(kit),
+            WM_MOUSEWHEEL => {
+                if let Some(wall) = &mut self.wall {
+                    wall.scroll_by(-((wp >> 16) as i16 as f32) * 0.6);
+                }
+            }
             PICKED => {
                 self.picking = false;
                 if let Some(path) = self.picked.lock().unwrap().take() {
@@ -386,6 +447,16 @@ impl Setup {
                 }
                 art::DONE => return self.finish(),
                 art::ABOUT => self.flip(),
+                art::SUPPORTERS => {
+                    self.wall = Some(Wall::open());
+                    self.hot = 0;
+                }
+                art::PREVIOUS | art::NEXT => {
+                    if let Some(wall) = &mut self.wall {
+                        let step = art::WALL_H - 42.;
+                        wall.scroll_by(if id == art::NEXT { step } else { -step });
+                    }
+                }
                 art::SHOP => {
                     // 让出最前，免得挡住打开的网页。
                     SetWindowPos(self.window.0, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -411,15 +482,42 @@ impl Setup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn failed_setup_does_not_arm_or_register_startup() {
-        let mut s = Setup {
+    fn setup() -> Setup {
+        Setup {
             window: Window(null_mut()), canvas: Canvas::default(), settings: Settings::default(),
             folder: std::env::temp_dir(), login: true, visible: false, sound: true, update: true,
-            direct_save: false, key: Hotkey::default(), listening: false, about: false, pay: Default::default(), first: true,
+            direct_save: false, key: Hotkey::default(), listening: false, about: false, wall: None, pay: Default::default(), first: true,
             notice: String::new(), picked: Arc::default(), picking: false, scale: 1.,
             at: POINT::default(), drag: None, hot: 0, born: 0,
-        };
+        }
+    }
+    #[test]
+    fn wall_pages_stop_at_both_ends_and_return_to_about() {
+        let mut s = setup();
+        s.flip();
+        let (_, pending) = std::sync::mpsc::channel();
+        let pic = WallImage::decode(include_bytes!("../assets/supporters.webp")).unwrap();
+        let end = pic.height(art::WALL_W) - art::WALL_H;
+        assert!(end > 0.);
+        s.wall = Some(Wall { pending, image: Some(pic), status: "", scroll: 0., last: None });
+        for _ in 0..6 { unsafe { s.press(art::NEXT); } }
+        assert_eq!(s.wall.as_ref().unwrap().scroll, end);
+        for _ in 0..6 { unsafe { s.press(art::PREVIOUS); } }
+        assert_eq!(s.wall.as_ref().unwrap().scroll, 0.);
+        unsafe { s.press(art::ABOUT); }
+        assert!(s.wall.is_none() && s.about);
+        assert!(WallImage::decode(b"bad").is_none());
+        assert!(WallImage::decode(include_bytes!("../assets/pay_wechat.webp")).is_none());
+    }
+    #[test]
+    #[ignore = "联网核对公开感谢墙"]
+    fn live_supporters() {
+        let bytes = update::get(SUPPORTERS, 2 << 20, |_| {}).unwrap();
+        assert!(WallImage::decode(&bytes).is_some());
+    }
+    #[test]
+    fn failed_setup_does_not_arm_or_register_startup() {
+        let mut s = setup();
         unsafe { s.press(art::DIRECT_SAVE) };
         assert!(s.direct_save);
         // 显示器句柄无效，模拟设置保存中途失败。
