@@ -1,10 +1,11 @@
 use crate::{
     art::{self, ease, Dial, Kit, DURATIONS, SNAP},
-    capture::Recorder,
+    capture::{Load, Recorder},
     paint::Canvas,
     panel::{self, Menu, Outcome, Setup},
     resident,
     review::Review,
+    skin::Skin,
     update,
     video::{now, Clip, Profile, SECOND},
     win::*,
@@ -80,6 +81,13 @@ pub struct App {
     dial: Dial,
     canvas: Canvas,
     kit: Kit,
+    // 录制时宝石由显卡绘制在单独的窗口上，charm 只负责接收鼠标。显卡不可用时退回 GDI+。
+    skin: Option<Skin>,
+    plain: bool,
+    // 当前接收鼠标的范围：展开、贴边方向与是否缩进。
+    glass: Option<(bool, (i32, i32), bool)>,
+    // 全屏程序正在前台，宝石停止转动。
+    still: bool,
     down: POINT,
     offset: POINT,
     tracking: bool,
@@ -105,6 +113,28 @@ pub struct App {
     saving: Option<(SaveTask, i64)>,
     toast: Option<Window>,
     recorder: Option<Recorder>,
+    gauge: Gauge,
+}
+// 性能面板的读数，每秒更新一次。
+#[derive(Default)]
+struct Gauge {
+    at: i64,
+    frames: u64,
+    cpu: i64,
+    text: String,
+}
+impl Gauge {
+    fn update(&mut self, t: i64, load: Load) {
+        let (cpu, memory) = footprint();
+        let span = t - self.at;
+        if self.at != 0 && span > 0 {
+            let fps = (load.frames.saturating_sub(self.frames)) as f64 * SECOND as f64 / span as f64;
+            let share = (cpu - self.cpu).max(0) as f64 * 100. / span as f64 / cores() as f64;
+            let speed = if fps < 0.5 { "画面静止".into() } else { format!("{fps:.0} 帧/秒") };
+            self.text = format!("{speed} · 跳 {} 帧 · CPU {share:.1}% · {} MB", load.lost, memory >> 20);
+        }
+        (self.at, self.frames, self.cpu) = (t, load.frames, cpu);
+    }
 }
 impl App {
     pub unsafe fn new(settings: Settings, owner: HANDLE) -> Ui<Self> {
@@ -131,6 +161,10 @@ impl App {
             dial: Dial { profile: settings.profile, ..Default::default() },
             canvas: Canvas::default(),
             kit: Kit::default(),
+            skin: None,
+            plain: false,
+            glass: None,
+            still: false,
             down: POINT::default(),
             offset: POINT::default(),
             tracking: false,
@@ -155,6 +189,7 @@ impl App {
             saving: None,
             toast: None,
             recorder: None,
+            gauge: Gauge::default(),
         };
         a.layout(settings.point)?;
         if !owner.is_null() {
@@ -196,7 +231,9 @@ impl App {
         }
         self.layout(Some(self.position))?;
         self.armed_at = now();
-        self.charm.shield(!resident::visible());
+        // 上次可能只是显卡暂时不可用，重新开始录制时再试一次。
+        self.plain = false;
+        self.shield(!resident::visible());
         self.recorder = Some(
             Recorder::start(self.monitor as isize, self.dial.profile).map_err(|e| format!("无法开始录制。{e}"))?,
         );
@@ -211,6 +248,8 @@ impl App {
     // 清掉所有仍能引用旧画面的对象，包括已展开但还没选时长的快照。
     pub unsafe fn pause(&mut self) {
         self.menu = None;
+        // 它引用着录制用的显卡设备，一并释放。
+        self.shed();
         self.recorder = None;
         self.frozen = Clip::default();
         self.review = None;
@@ -265,7 +304,20 @@ impl App {
             self.retries += 1;
             return Ok(());
         }
+        self.gauge.update(t, rec.load());
+        if self.menu.is_some() {
+            let status = self.status();
+            if let Some(m) = &mut self.menu {
+                (m.status, m.stats) = (status, self.gauge.text.clone());
+            }
+        }
+        let still = covered(self.monitor);
+        if still != self.still {
+            self.still = still;
+            self.wake();
+        }
         if self.dial.loading && m.frames != 0 {
+            self.dress();
             self.dial.loading = false;
             self.dial.active = true;
             self.dial.available = m.available;
@@ -420,6 +472,95 @@ impl App {
         let t = ease(self.dial.open);
         POINT { x: (x + (u - x) * t).round() as i32, y: (y + (v - y) * t).round() as i32 }
     }
+    unsafe fn shield(&self, on: bool) {
+        self.charm.shield(on);
+        if let Some(s) = &self.skin {
+            s.window.shield(on);
+        }
+    }
+    unsafe fn reveal(&self, on: bool) {
+        let windows = [Some(&self.charm), self.skin.as_ref().map(|s| &s.window)];
+        for w in windows.into_iter().flatten() {
+            if on { w.show() } else { w.hide() }
+        }
+    }
+    // 换成显卡绘制。失败时继续使用 GDI+，不影响录制。
+    unsafe fn dress(&mut self) {
+        let Some(device) = self.recorder.as_ref().and_then(Recorder::device) else { return };
+        if self.plain || self.skin.is_some() {
+            return;
+        }
+        let size = |v: f32| (v * self.scale).ceil() as u32;
+        match Skin::new(self.charm.0, &device, size(art::STAGE.0), size(art::STAGE.1)) {
+            Ok(s) => {
+                s.window.shield(!resident::visible());
+                self.skin = Some(s);
+                self.glass = None;
+                self.show();
+                if self.visible {
+                    self.reveal(true);
+                }
+            }
+            Err(_) => self.plain = true,
+        }
+    }
+    unsafe fn shed(&mut self) {
+        if self.skin.take().is_some() {
+            self.show();
+        }
+    }
+    // 法阵展开后的中心。显卡版本的窗口固定在这里，展开时只移动其中的图形，不会抖动。
+    fn spread(&self) -> POINT {
+        let s = self.scale;
+        let rest = self.anchor.unwrap_or(self.position);
+        let (half, top, bottom) = art::OPEN_EXTENT;
+        let b = self.bounds;
+        let fit = |v: i32, lo: f32, hi: f32| (v as f32).min(hi).max(lo.min(hi)).round() as i32;
+        POINT {
+            x: fit(rest.x, b.left as f32 + half * s, b.right as f32 - half * s),
+            y: fit(rest.y, b.top as f32 + top * s, b.bottom as f32 - bottom * s),
+        }
+    }
+    unsafe fn glow(&mut self, c: POINT) -> bool {
+        let base = self.spread();
+        let scale = self.scale;
+        let size = |v: f32| (v * scale).ceil() as u32;
+        let (w, h) = (size(art::STAGE.0), size(art::STAGE.1));
+        let Some(skin) = &mut self.skin else { return false };
+        let middle = (w as f32 * 0.5, (art::OPEN_EXTENT.1 * scale).round());
+        let origin = (middle.0 + (c.x - base.x) as f32, middle.1 + (c.y - base.y) as f32);
+        let (dial, kit) = (&self.dial, &mut self.kit);
+        let done = skin
+            .resize(w, h)
+            .and_then(|_| skin.draw(origin, scale, self.fade.clamp(0., 1.), |p| art::charm_on(p, kit, dial)));
+        if done.is_err() {
+            self.plain = true;
+            self.skin = None;
+            return false;
+        }
+        skin.place(base.x - middle.0 as i32, base.y - middle.1 as i32);
+        // 透明的鼠标感应层只在形状变化时重画，平时只跟着移动。
+        let docked = self.side != (0, 0);
+        let open = self.dial.open > 0.;
+        let shape = (open, self.side, self.dial.tuck >= 1.);
+        let half = if open { 140. } else { 56. };
+        let edge = (half * scale).ceil() as i32 * 2;
+        if self.glass != Some(shape) || self.canvas.w != edge {
+            let dial = &self.dial;
+            self.canvas.paint(edge, edge, (edge as f32 * 0.5, edge as f32 * 0.5), scale, |p| {
+                if open {
+                    p.dot(0., 0., 139., 0x01000000);
+                } else if docked {
+                    art::sense(p, dial);
+                } else {
+                    p.dot(0., 0., 40., 0x01000000);
+                }
+            });
+            self.glass = Some(shape);
+        }
+        self.canvas.show(self.charm.0, c.x - edge / 2, c.y - edge / 2, 255);
+        true
+    }
     fn show(&mut self) {
         if !self.visible || self.review.is_some() {
             return;
@@ -430,6 +571,10 @@ impl App {
         let half = art::label_width(&self.dial.label()) * 0.5 + 6.;
         let (l, r) = ((b.left - c.x) as f32 / self.scale, (b.right - c.x) as f32 / self.scale);
         self.dial.shift = if half > r { r - half } else if -half < l { l + half } else { 0. };
+        if unsafe { self.glow(c) } {
+            return;
+        }
+        self.glass = None;
         art::charm(&mut self.canvas, &mut self.kit, &self.dial, self.scale);
         let top = (art::extent(&self.dial).1 * self.scale) as i32;
         let alpha = (self.fade.clamp(0., 1.) * 255.).round() as u8;
@@ -524,7 +669,7 @@ impl App {
         if !self.dial.note.is_empty() && t >= self.note_until {
             self.dial.note.clear();
         }
-        if self.dial.active || self.dial.loading {
+        if (self.dial.active || self.dial.loading) && !(self.still && !self.open) {
             self.dial.spin += dt / SECOND as f32;
         }
         if self.dial.hovered || self.open || self.pressed != 0 || !self.dial.note.is_empty() || self.dial.loading {
@@ -545,22 +690,25 @@ impl App {
         if self.fade > 0. && !self.visible && self.review.is_none() {
             self.visible = true;
             self.show();
-            self.charm.show();
+            self.reveal(true);
         }
         self.show();
         if self.fade == 0. && self.visible {
             self.visible = false;
             self.anchor = None;
-            self.charm.hide();
+            self.reveal(false);
             self.dial.hovered = false;
         }
         let settled = self.animation == 0 && self.fade == target && self.dial.tuck == goal;
         let h = self.charm.0;
-        // 动画期间满帧；法阵展开时 30 帧；平时宝石缓慢自转 12 帧；缩进屏幕边或隐藏后完全停下。
+        // 动画期间与法阵展开时满帧（GDI+ 版本展开后 30 帧）；平时宝石缓慢自转 12 帧；缩进屏幕边或隐藏后完全停下。
         if !settled {
             SetTimer(h, 1, 15, None);
         } else if self.dial.open > 0. {
-            SetTimer(h, 1, 33, None);
+            SetTimer(h, 1, if self.skin.is_some() { 15 } else { 33 }, None);
+        } else if self.still && self.dial.note.is_empty() && !self.dial.hovered && self.dial.active && !(self.side != (0, 0) && self.dial.tuck < 1.) {
+            // 全屏程序在前台时，宝石静止，不再占用任何资源。
+            KillTimer(h, 1);
         } else if self.visible && self.dial.tuck < 1. && (self.dial.active || self.dial.loading || self.side != (0, 0)) {
             SetTimer(h, 1, 80, None);
         } else if self.dial.note.is_empty() {
@@ -647,7 +795,7 @@ impl App {
         }
     }
     unsafe fn hidden_before_play(&mut self) {
-        self.charm.hide();
+        self.reveal(false);
         KillTimer(self.charm.0, 1);
         KillTimer(self.charm.0, 3);
         self.visible = false;
@@ -681,6 +829,15 @@ impl App {
         }
         Ok(())
     }
+    fn status(&self) -> String {
+        let Some(rec) = self.recorder.as_ref().filter(|_| self.dial.active) else { return self.state().into() };
+        let (rate, time) = (rec.load().rate, art::clock(rec.meter().available));
+        if rate < self.dial.profile.fps() {
+            format!("可回看 {time} · 已自动降到 {rate} 帧")
+        } else {
+            format!("正在录制 · 可回看 {time}")
+        }
+    }
     unsafe fn open_menu(&mut self) -> Ui<()> {
         if let Some(r) = &self.review {
             SetForegroundWindow(r.screen.0);
@@ -691,11 +848,7 @@ impl App {
             return Ok(());
         }
         let available = self.recorder.as_ref().map_or(0, |r| r.meter().available);
-        let status = if self.dial.active {
-            format!("正在录制 · 可回看 {}", art::clock(available))
-        } else {
-            self.state().into()
-        };
+        let status = self.status();
         let hint = if self.shortcut && !resident::direct_save() {
             resident::hotkey().name()
         } else {
@@ -704,6 +857,9 @@ impl App {
         let entries = panel::entries(!self.owner.is_null(), self.dial.active && available >= SECOND, &hint);
         self.menu = None;
         self.menu = Some(Menu::new(&mut self.kit, entries, status, self.dial.active)?);
+        if let (Some(m), true) = (&mut self.menu, self.dial.active) {
+            m.stats = self.gauge.text.clone();
+        }
         Ok(())
     }
     unsafe fn choose(&mut self, id: usize) -> Ui<()> {
@@ -754,10 +910,10 @@ impl App {
                 self.dial.tuck = 0.;
                 self.last_inside = now();
                 self.layout(Some(self.position))?;
-                self.charm.shield(!self.owner.is_null() && !resident::visible());
+                self.shield(!self.owner.is_null() && !resident::visible());
                 if first {
                     self.action = Action::Arm;
-                } else if self.recorder.is_some() && (old.eco, old.seconds) != (s.profile.eco, s.profile.seconds) {
+                } else if self.recorder.is_some() && (old.quality, old.seconds) != (s.profile.quality, s.profile.seconds) {
                     // 画质和时长决定缓存结构，更改后重新开始录制。
                     self.pause();
                     self.start_if_ready()?;
@@ -928,6 +1084,15 @@ impl App {
                 self.layout(Some(self.position))?;
                 self.toggle(false, true);
             }
+            // 分辨率变化时录制继续，之前的内容保留。显示器真的换了才重新开始。
+            WM_DISPLAYCHANGE => {
+                if resident::display(self.monitor).as_deref() == Some(&self.screen_name) {
+                    self.layout(Some(self.position))?;
+                    self.toggle(false, true);
+                } else {
+                    self.pause();
+                }
+            }
             _ => return Ok(None),
         }
         Ok(Some(0))
@@ -951,6 +1116,7 @@ impl App {
                 | WM_CAPTURECHANGED
                 | WM_ACTIVATE
                 | PICKED
+                | TICK
         );
         let done = if msg == WM_ACTIVATE { None } else { Some(0) };
         if self.menu.as_ref().is_some_and(|m| m.window.0 == w) {
@@ -1012,6 +1178,7 @@ impl Drop for App {
             self.setup = None;
             self.review = None;
             self.toast = None;
+            self.skin = None;
             self.recorder = None;
             if let Some((task, _)) = self.saving.take() {
                 let _ = task.join();

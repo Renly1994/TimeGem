@@ -1,4 +1,5 @@
-use std::{io::Cursor, ptr::null_mut};
+use crate::skin::Batch;
+use std::{cell::RefCell, io::Cursor, ptr::{null, null_mut}};
 use windows_sys::{
     core::w,
     Win32::{
@@ -115,11 +116,17 @@ impl Canvas {
                 gp::GdipSetCompositingQuality(ctx, gp::CompositingQualityHighSpeed);
                 gp::GdipTranslateWorldTransform(ctx, origin.0, origin.1, gp::MatrixOrderPrepend);
                 gp::GdipScaleWorldTransform(ctx, scale, scale, gp::MatrixOrderPrepend);
-                draw(&Painter(ctx));
+                draw(&Painter(ctx, null()));
                 gp::GdipDeleteGraphics(ctx);
             }
             gp::GdipDisposeImage(surface.cast());
         }
+    }
+    pub fn pixels(&self) -> &[u8] {
+        if self.data.is_null() {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.data, (self.w * self.h * 4) as usize) }
     }
     #[cfg(test)]
     pub fn bmp(&self, path: &str) {
@@ -157,8 +164,22 @@ pub fn faded(rgb: u32, a: f32) -> u32 {
     (rgb & 0xffffff) | ((a.clamp(0., 1.) * 255.) as u32) << 24
 }
 
-pub struct Painter(*mut gp::GpGraphics);
+// 默认画到 GDI+ 画布；指定了图形列表时，改为收集起来交给显卡。
+pub struct Painter(*mut gp::GpGraphics, *const RefCell<Batch>);
 impl Painter {
+    pub fn on(batch: &RefCell<Batch>) -> Self {
+        Self(null_mut(), batch)
+    }
+    // 只在绘制闭包内使用，图形列表的寿命总是更长。
+    fn batch(&self) -> Option<std::cell::RefMut<'_, Batch>> {
+        unsafe { self.1.as_ref() }.map(|b| b.borrow_mut())
+    }
+    // 只有显卡版本使用；GDI+ 版本由 Sigil 直接写像素。
+    pub fn sigil(&self, r: f32, spin: [f32; 3], gain: f32) {
+        if let Some(mut b) = self.batch() {
+            b.sigil(r, spin, gain);
+        }
+    }
     fn pen(&self, col: u32, width: f32, draw: impl FnOnce(*mut gp::GpPen)) {
         unsafe {
             let mut pen = null_mut();
@@ -182,16 +203,25 @@ impl Painter {
         }
     }
     pub fn line(&self, x: f32, y: f32, u: f32, v: f32, width: f32, col: u32) {
+        if let Some(mut b) = self.batch() {
+            return b.line(x, y, u, v, width, col);
+        }
         self.pen(col, width, |p| unsafe {
             gp::GdipDrawLine(self.0, p, x, y, u, v);
         });
     }
     pub fn ring(&self, x: f32, y: f32, r: f32, width: f32, col: u32) {
+        if let Some(mut b) = self.batch() {
+            return b.round(x - r, y - r, 2. * r, 2. * r, r, width, col);
+        }
         self.pen(col, width, |p| unsafe {
             gp::GdipDrawEllipse(self.0, p, x - r, y - r, 2. * r, 2. * r);
         });
     }
     pub fn dot(&self, x: f32, y: f32, r: f32, col: u32) {
+        if let Some(mut b) = self.batch() {
+            return b.round(x - r, y - r, 2. * r, 2. * r, r, 0., col);
+        }
         self.solid(col, |b| unsafe {
             gp::GdipFillEllipse(self.0, b, x - r, y - r, 2. * r, 2. * r);
         });
@@ -199,6 +229,9 @@ impl Painter {
     pub fn glow(&self, x: f32, y: f32, r: f32, col: u32) {
         if r < 0.1 || col >> 24 == 0 {
             return;
+        }
+        if let Some(mut b) = self.batch() {
+            return b.glow(x, y, r, col);
         }
         unsafe {
             let mut path = null_mut();
@@ -224,6 +257,9 @@ impl Painter {
         gp::GdipClosePathFigure(path);
     }
     pub fn round_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, col: u32) {
+        if let Some(mut b) = self.batch() {
+            return b.round(x, y, w, h, r, width, col);
+        }
         unsafe {
             let mut path = null_mut();
             gp::GdipCreatePath(gp::FillModeAlternate, &mut path);
@@ -236,6 +272,14 @@ impl Painter {
     }
     // 以 (x, y) 为原点旋转并缩放后绘制。
     pub fn turned(&self, x: f32, y: f32, degrees: f32, sx: f32, sy: f32, draw: impl FnOnce(&Painter)) {
+        if !self.1.is_null() {
+            let old = self.batch().map(|mut b| b.turn(x, y, degrees, sx, sy));
+            draw(self);
+            if let (Some(mut b), Some(old)) = (self.batch(), old) {
+                b.restore(old);
+            }
+            return;
+        }
         unsafe {
             let mut state = 0;
             gp::GdipSaveGraphics(self.0, &mut state);
@@ -247,6 +291,9 @@ impl Painter {
         }
     }
     pub fn fill_round(&self, x: f32, y: f32, w: f32, h: f32, r: f32, col: u32) {
+        if let Some(mut b) = self.batch() {
+            return b.round(x, y, w, h, r, 0., col);
+        }
         unsafe {
             let mut path = null_mut();
             gp::GdipCreatePath(gp::FillModeAlternate, &mut path);
@@ -266,6 +313,19 @@ impl Painter {
         self.fill_round(x, y, w, h, r, faded(0x0b0f0d, a * 0.985));
         self.round_rect(x + 0.5, y + 0.5, w - 1., h - 1., r, 1., faded(0xd8ffe4, a * 0.11));
     }
+    // 不透明的 BGRA 图片，缩放到指定矩形。
+    pub fn picture(&self, data: &[u8], w: u32, h: u32, x: f32, y: f32, tw: f32, th: f32) {
+        if data.len() < (w * h * 4) as usize {
+            return;
+        }
+        unsafe {
+            let mut image = null_mut();
+            if gp::GdipCreateBitmapFromScan0(w as i32, h as i32, w as i32 * 4, PARGB, data.as_ptr(), &mut image) == 0 {
+                gp::GdipDrawImageRect(self.0, image.cast(), x, y, tw, th);
+                gp::GdipDisposeImage(image.cast());
+            }
+        }
+    }
     pub fn polygon(&self, points: &[(f32, f32)], col: u32) {
         let pts: Vec<_> = points.iter().map(|&(x, y)| gp::PointF { X: x, Y: y }).collect();
         self.solid(col, |b| unsafe {
@@ -273,6 +333,9 @@ impl Painter {
         });
     }
     pub fn text(&self, s: &str, x: f32, y: f32, px: f32, color: u32, bold: bool) {
+        if let Some(mut b) = self.batch() {
+            return b.text(s, x, y, px, color, bold);
+        }
         self.write(s, (x - 240., y, 480.), px, color, bold, 1);
     }
     pub fn left(&self, s: &str, x: f32, y: f32, w: f32, px: f32, color: u32, bold: bool) {
@@ -333,6 +396,15 @@ pub struct Jewel {
 }
 
 impl Jewel {
+    // 某一角度点亮时的预乘 BGRA 图片，交给显卡保存。
+    pub fn pixels(index: usize) -> Option<(u32, Vec<u8>)> {
+        let mut j = Self::default();
+        j.load(index % TURN, true)?;
+        Some((j.edge as u32, j.pixels))
+    }
+    pub fn edge() -> u32 {
+        Self::pixels(0).map_or(1, |p| p.0)
+    }
     fn load(&mut self, index: usize, lit: bool) -> Option<()> {
         let mut d = image_webp::WebPDecoder::new(Cursor::new(shard(index))).ok()?;
         let (w, h) = d.dimensions();
@@ -362,6 +434,9 @@ impl Jewel {
     // 以 (x, y) 为中心，半径 r 为整张图的一半。
     pub fn draw(&mut self, p: &Painter, index: usize, lit: bool, x: f32, y: f32, r: f32) {
         let index = index % TURN;
+        if let Some(mut b) = p.batch() {
+            return b.gem(index, lit, x, y, r);
+        }
         if self.key != Some((index, lit)) && self.load(index, lit).is_none() {
             return;
         }
@@ -445,6 +520,12 @@ pub struct Sigil {
     edge: usize,
 }
 impl Sigil {
+    // 三层光的强度图与边长。
+    pub fn maps() -> (u32, Vec<Vec<u8>>) {
+        let mut s = Self::default();
+        s.load();
+        (s.edge as u32, s.layers)
+    }
     fn load(&mut self) {
         self.layers = crate::stage::LIGHTS
             .iter()

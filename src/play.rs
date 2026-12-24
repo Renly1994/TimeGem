@@ -1,10 +1,14 @@
 use crate::{
-    codec::{media_type, transform_output},
+    codec::{media_type, transform_output, Apartment, Media},
     gpu::{Device, Processor},
     stage::Picture,
     video::{nals, now, Clip, Frame, SECOND},
 };
-use std::{collections::VecDeque, ptr, slice};
+use std::{
+    collections::{HashMap, VecDeque},
+    ptr, slice,
+    sync::mpsc,
+};
 use windows::{
     core::{Error, Interface, Result},
     Win32::{
@@ -160,9 +164,12 @@ fn frame_at(c: &Clip, position: i64) -> usize {
     c.frames.partition_point(|f| f.time <= c.start + position).saturating_sub(1)
 }
 
-fn rewind_frame(c: &Clip, position: i64) -> usize {
+// 倒流期间能够逐帧解码的像素总量，约合 1080p 的 1800 帧。
+pub const WORKLOAD: u64 = 1920 * 1080 * 1800;
+
+fn rewind_frame(c: &Clip, position: i64, workload: u64) -> usize {
     let f = frame_at(c, position);
-    if c.duration() <= 45 * SECOND {
+    if c.duration() <= 45 * SECOND && c.frames.len() as u64 * c.width as u64 * c.height as u64 <= workload {
         return f;
     }
     // 长片段优先取关键帧，起点前用于解码的画面不能作为倒流样张。
@@ -171,7 +178,8 @@ fn rewind_frame(c: &Clip, position: i64) -> usize {
 }
 
 impl Player {
-    pub unsafe fn new(c: &Clip, device: ID3D11Device) -> Result<Self> {
+    // workload 为倒流期间允许解码的像素总量，超出时只取关键帧。
+    pub unsafe fn new(c: &Clip, device: ID3D11Device, workload: u64) -> Result<Self> {
         let gpu = Device::bind(device)?;
         let shape = (c.width, c.height);
         let proc = gpu.processor(shape, shape, c.fps, false)?;
@@ -188,7 +196,7 @@ impl Player {
         let mut targets: Vec<usize> = Vec::new();
         for i in 0..MOMENTS {
             let t = c.duration() as f64 * (1. - i as f64 / (MOMENTS - 1) as f64);
-            let f = rewind_frame(c, t as i64);
+            let f = rewind_frame(c, t as i64, workload);
             if targets.last() != Some(&f) {
                 targets.push(f);
             }
@@ -211,12 +219,8 @@ impl Player {
         &self.gpu.d3d
     }
 
-    unsafe fn blit(&mut self, sample: &IMFSample, small: Option<&ID3D11VideoProcessorOutputView>) -> Result<()> {
-        let proc = match (small, &self.rewind) {
-            (Some(_), Some(r)) => &r.proc,
-            _ => &self.proc,
-        };
-        let view = small.unwrap_or(&self.view);
+    unsafe fn blit(&mut self, sample: &IMFSample, small: Option<(&Processor, &ID3D11VideoProcessorOutputView)>) -> Result<()> {
+        let (proc, view) = small.unwrap_or((&self.proc, &self.view));
         let buf = sample.GetBufferByIndex(0)?;
         if let Ok(dx) = buf.cast::<IMFDXGIBuffer>() {
             let mut raw = ptr::null_mut();
@@ -281,7 +285,11 @@ impl Player {
         }
         let shot = Picture::new(&self.gpu.d3d, r.size.0, r.size.1)?;
         let view = self.gpu.output_view(&r.proc, &shot.tex)?;
-        self.blit(&sample, Some(&view))?;
+        // 暂时取出，避免与解码器同时借用。
+        let r = self.rewind.take().ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        let result = self.blit(&sample, Some((&r.proc, &view)));
+        self.rewind = Some(r);
+        result?;
         if let Some(r) = self.rewind.as_mut() {
             r.shots[slot] = Some(shot);
             r.queue.pop_front();
@@ -299,6 +307,15 @@ impl Player {
         let (i, k) = (at as usize, at.fract());
         let shot = |i: usize| r.shots[r.moments[i.min(ready - 1)]].as_ref();
         Some((shot(i)?, shot(i + 1)?, k))
+    }
+    // 取回当前显示的原始尺寸画面。
+    pub fn shot(&self) -> Result<Shot> {
+        unsafe { download(&self.gpu.d3d, &self.gpu.ctx, &self.sharp.tex, self.decoder_size()) }
+    }
+    fn decoder_size(&self) -> (u32, u32) {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.sharp.tex.GetDesc(&mut d) };
+        (d.Width, d.Height)
     }
     pub fn finish_rewind(&mut self) {
         self.rewind = None;
@@ -333,6 +350,30 @@ impl Player {
         Ok(true)
     }
     unsafe fn decode(&mut self, c: &Clip, target: usize) -> Result<()> {
+        let frame = self.fetch(c, target)?;
+        self.blit(&frame, None)?;
+        self.visible = Some(target);
+        Ok(())
+    }
+    // 解码某一帧并缩放到指定的图片。
+    unsafe fn decode_to(
+        &mut self,
+        c: &Clip,
+        target: usize,
+        proc: &Processor,
+        view: &ID3D11VideoProcessorOutputView,
+    ) -> Result<()> {
+        self.visible = None;
+        let frame = match self.fetch(c, target) {
+            Err(_) if self.hardware => {
+                self.software(c)?;
+                self.fetch(c, target)?
+            }
+            other => other?,
+        };
+        self.blit(&frame, Some((proc, view)))
+    }
+    unsafe fn fetch(&mut self, c: &Clip, target: usize) -> Result<IMFSample> {
         // 解码器被正常播放占用，倒流样张如需继续要重新定位。
         if let Some(r) = self.rewind.as_mut() {
             r.group = None;
@@ -346,11 +387,119 @@ impl Player {
         while self.decoder.decoded < target {
             self.decoder.next(&c.frames, &c.header)?;
         }
-        let frame = self.decoder.next(&c.frames, &c.header)?;
-        self.blit(&frame, None)?;
-        self.visible = Some(target);
-        Ok(())
+        self.decoder.next(&c.frames, &c.header)
     }
+}
+
+// 内存中的 BGRA 图片。
+#[derive(Clone)]
+pub struct Shot {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+pub unsafe fn download(
+    d3d: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    tex: &ID3D11Texture2D,
+    (w, h): (u32, u32),
+) -> Result<Shot> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    tex.GetDesc(&mut desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+    let mut copy = None;
+    d3d.CreateTexture2D(&desc, None, Some(&mut copy))?;
+    let copy = copy.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    ctx.CopyResource(&copy, tex);
+    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+    ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h as usize {
+        let row = map.pData.cast::<u8>().add(y * map.RowPitch as usize);
+        data.extend_from_slice(slice::from_raw_parts(row, w as usize * 4));
+    }
+    ctx.Unmap(&copy, 0);
+    for p in data.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    Ok(Shot { width: w, height: h, data })
+}
+
+// 进度条上的缩略图。后台线程只解码最近的关键帧，最新的请求优先。
+pub struct Thumbs {
+    ask: Option<mpsc::Sender<usize>>,
+    done: mpsc::Receiver<(usize, Shot)>,
+    cache: HashMap<usize, Shot>,
+    asked: Option<usize>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+pub const THUMB: u32 = 320;
+impl Thumbs {
+    pub fn new(clip: Clip, device: ID3D11Device) -> Self {
+        let (ask, wanted) = mpsc::channel();
+        let (tx, done) = mpsc::channel();
+        let work = move || {
+            let Ok(_com) = Apartment::init() else { return };
+            let Ok(_media) = Media::init() else { return };
+            let _ = unsafe { thumbnails(&clip, device, wanted, tx) };
+        };
+        let worker = std::thread::Builder::new().name("timegem-thumb".into()).spawn(work).ok();
+        Self { ask: Some(ask), done, cache: HashMap::new(), asked: None, worker }
+    }
+    // 返回这个位置的缩略图；还没解码好时先返回空，稍后再问。
+    pub fn at(&mut self, c: &Clip, position: i64) -> Option<(usize, &Shot)> {
+        while let Ok((key, shot)) = self.done.try_recv() {
+            if self.cache.len() >= 120 {
+                self.cache.clear();
+            }
+            self.cache.insert(key, shot);
+        }
+        // 起点之前的关键帧不属于这一段，用它之后的画面代替。
+        let key = c.key_before(c.start + position);
+        if !self.cache.contains_key(&key) && self.asked != Some(key) {
+            self.asked = Some(key);
+            let _ = self.ask.as_ref()?.send(key);
+        }
+        self.cache.get(&key).map(|s| (key, s))
+    }
+}
+impl Drop for Thumbs {
+    fn drop(&mut self) {
+        self.ask = None;
+        if let Some(t) = self.worker.take() {
+            let _ = t.join();
+        }
+    }
+}
+unsafe fn thumbnails(
+    c: &Clip,
+    device: ID3D11Device,
+    wanted: mpsc::Receiver<usize>,
+    tx: mpsc::Sender<(usize, Shot)>,
+) -> Result<()> {
+    let mut player = Player::new(c, device, 0)?;
+    player.finish_rewind();
+    let k = (THUMB as f32 / c.width.max(c.height) as f32).min(1.);
+    let fit = |v: u32| ((v as f32 * k) as u32 & !1).max(2);
+    let size = (fit(c.width), fit(c.height));
+    let small = Picture::new(&player.gpu.d3d, size.0, size.1)?;
+    let proc = player.gpu.processor((c.width, c.height), size, c.fps, false)?;
+    let view = player.gpu.output_view(&proc, &small.tex)?;
+    while let Ok(mut key) = wanted.recv() {
+        while let Ok(newer) = wanted.try_recv() {
+            key = newer;
+        }
+        let target = if c.frames[key].time < c.start { frame_at(c, 0) } else { key };
+        player.rewind = None;
+        player.decode_to(c, target, &proc, &view)?;
+        if tx.send((key, download(&player.gpu.d3d, &player.gpu.ctx, &small.tex, size)?)).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -363,7 +512,7 @@ mod tests {
             .map(|i| Frame { time: i * SECOND / 2, key: i % 2 == 0, data: Default::default() })
             .collect();
         let clip = Clip { end: 60 * SECOND + SECOND / 2, frames, ..Default::default() }.tail(60);
-        assert_eq!(rewind_frame(&clip, 0), 1);
-        assert_eq!(rewind_frame(&clip, SECOND), 2);
+        assert_eq!(rewind_frame(&clip, 0, WORKLOAD), 1);
+        assert_eq!(rewind_frame(&clip, SECOND, WORKLOAD), 2);
     }
 }

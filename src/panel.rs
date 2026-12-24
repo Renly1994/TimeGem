@@ -88,7 +88,8 @@ pub struct Menu {
     pub window: Window,
     canvas: Canvas,
     entries: Vec<Entry>,
-    status: String,
+    pub status: String,
+    pub stats: String,
     lit: bool,
     scale: f32,
     at: POINT,
@@ -108,14 +109,14 @@ impl Menu {
             y: top.min(work.bottom - h).max(work.top) - e,
         };
         let window = open(at)?;
-        let mut m = Self { window, canvas: Canvas::default(), entries, status, lit, scale, at, hot: 0, born: now() };
+        let mut m = Self { window, canvas: Canvas::default(), entries, status, stats: String::new(), lit, scale, at, hot: 0, born: now() };
         m.draw(kit);
         present(&m.window);
         Ok(m)
     }
     fn draw(&mut self, kit: &mut Kit) {
         let t = (now() - self.born) as f32 / SECOND as f32;
-        let look = Look { title: "时间宝石", status: &self.status, lit: self.lit, spin: t };
+        let look = Look { title: "时间宝石", status: &self.status, stats: &self.stats, lit: self.lit, spin: t };
         art::menu(&mut self.canvas, kit, self.scale, &self.entries, self.hot, &look);
         let k = art::ease(t / 0.13);
         let y = self.at.y + ((1. - k) * 6. * self.scale) as i32;
@@ -226,6 +227,7 @@ pub struct Setup {
     sound: bool,
     update: bool,
     direct_save: bool,
+    rewind: u8,
     key: Hotkey,
     // 正在等待用户按下新的快捷键。
     pub listening: bool,
@@ -262,6 +264,7 @@ impl Setup {
             sound: resident::sound(),
             update: resident::update(),
             direct_save: resident::direct_save(),
+            rewind: resident::rewind(),
             key: resident::hotkey(),
             listening: false,
             about: false,
@@ -314,6 +317,7 @@ impl Setup {
             sound: self.sound,
             update: self.update,
             direct_save: self.direct_save,
+            rewind: self.rewind,
             key: &key,
             listening: self.listening,
             first: self.first,
@@ -344,6 +348,7 @@ impl Setup {
             resident::set_sound(self.sound)?;
             resident::set_hotkey(self.key)?;
             resident::set_direct_save(self.direct_save)?;
+            resident::set_rewind(self.rewind)?;
             resident::set_update(self.update)?;
             resident::confirm_folder(folder, self.login)
         });
@@ -468,8 +473,9 @@ impl Setup {
                 art::SOUND => self.sound = !self.sound,
                 art::LOGIN => self.login = !self.login,
                 art::UPDATE => self.update = !self.update,
+                id if id >= art::REWIND => self.rewind = (id - art::REWIND) as u8,
                 id if id >= art::DOCK => self.settings.dock = [1, 0, 2][(id - art::DOCK) as usize],
-                id if id >= art::QUALITY => self.settings.profile.eco = id > art::QUALITY,
+                id if id >= art::QUALITY => self.settings.profile.quality = [1, 0, 2, 3][(id - art::QUALITY) as usize],
                 id if id >= art::SECONDS => {
                     self.settings.profile.seconds = [60, 300, 600][(id - art::SECONDS) as usize]
                 }
@@ -486,7 +492,7 @@ mod tests {
         Setup {
             window: Window(null_mut()), canvas: Canvas::default(), settings: Settings::default(),
             folder: std::env::temp_dir(), login: true, visible: false, sound: true, update: true,
-            direct_save: false, key: Hotkey::default(), listening: false, about: false, wall: None, pay: Default::default(), first: true,
+            direct_save: false, rewind: 0, key: Hotkey::default(), listening: false, about: false, wall: None, pay: Default::default(), first: true,
             notice: String::new(), picked: Arc::default(), picking: false, scale: 1.,
             at: POINT::default(), drag: None, hot: 0, born: 0,
         }

@@ -1,7 +1,7 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    for file in ["resources.rc", "app.manifest", "assets/gem.ico", "src/portal.hlsl"] {
+    for file in ["resources.rc", "app.manifest", "assets/gem.ico", "src/portal.hlsl", "src/skin.hlsl"] {
         println!("cargo:rerun-if-changed={file}");
     }
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -15,11 +15,19 @@ fn main() {
         .filter(|p| p.exists())
         .max()
         .unwrap_or_else(|| PathBuf::from("rc.exe"));
-    for (kind, entry) in [("vs", "vs_full"), ("ps", "ps_portal"), ("vs", "vs_spark"), ("ps", "ps_spark")] {
+    let shaders = [
+        ("vs", "vs_full", "portal"),
+        ("ps", "ps_portal", "portal"),
+        ("vs", "vs_spark", "portal"),
+        ("ps", "ps_spark", "portal"),
+        ("vs", "vs_skin", "skin"),
+        ("ps", "ps_skin", "skin"),
+    ];
+    for (kind, entry, file) in shaders {
         let status = Command::new(rc.with_file_name("fxc.exe"))
             .args(["/nologo", "/O3", "/T", &format!("{kind}_5_0"), "/E", entry, "/Fo"])
             .arg(dir.join(format!("{entry}.cso")))
-            .arg("src/portal.hlsl")
+            .arg(format!("src/{file}.hlsl"))
             .status()
             .expect("请安装 Windows SDK 的着色器编译器");
         assert!(status.success(), "着色器编译失败");

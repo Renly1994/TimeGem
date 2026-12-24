@@ -28,53 +28,244 @@ use windows::{
 };
 
 pub const RATE: i64 = 48_000;
-// 每 0.1 秒存成一块，整块无声就不占内存。
-const SLOT: i64 = RATE / 10;
-const BLOCK: usize = SLOT as usize * 2;
+// 时间轴按 AAC 包的长度划分成格，整段无声的格不占内存。
+const GRID: i64 = PACKET as i64;
+const BLOCK: usize = PACKET as usize * 2;
+// 连续安静这么多格（约 1 秒）后停下编码器，有声音时再开始。
+const QUIET: i64 = 47;
 
 // 100 纳秒时刻与采样序号的换算。
 fn sample_at(t: i64) -> i64 {
     t * 3 / 625
 }
 
-// 一段声音，按块号从小到大排列，缺少的块即静音。
+// 一段声音，按格号从小到大排列，缺少的格即静音。
+// 大部分是压缩包，只有最近几格和压缩不可用时才是原始采样。
 #[derive(Clone, Default)]
-pub struct Track(Vec<(i64, Arc<[i16]>)>);
+pub struct Track {
+    packets: Vec<(i64, Arc<[u8]>)>,
+    raw: Vec<(i64, Arc<[i16]>)>,
+    config: Arc<[u8]>,
+}
 impl Track {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.packets.is_empty() && self.raw.is_empty()
     }
     pub fn trim(&mut self, start: i64) {
-        let first = sample_at(start).div_euclid(SLOT);
-        self.0.retain(|b| b.0 >= first);
+        let first = sample_at(start).div_euclid(GRID);
+        self.packets.retain(|b| b.0 >= first - LEAD);
+        self.raw.retain(|b| b.0 >= first);
     }
 }
-// 连续读取时记住当前块，避免逐个采样查找。
+
+unsafe fn pcm_type() -> Result<IMFMediaType> {
+    let ty = MFCreateMediaType()?;
+    ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    ty.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+    ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+    ty.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
+    ty.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+    ty.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, RATE as u32 * 4)?;
+    ty.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+    Ok(ty)
+}
+unsafe fn aac_type() -> Result<IMFMediaType> {
+    let ty = MFCreateMediaType()?;
+    ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    ty.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+    ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+    ty.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
+    ty.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+    ty.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+    Ok(ty)
+}
+unsafe fn bytes_sample(data: &[u8], at: i64) -> Result<IMFSample> {
+    let buffer = MFCreateMemoryBuffer(data.len() as u32)?;
+    let mut target = std::ptr::null_mut();
+    buffer.Lock(&mut target, None, None)?;
+    slice::from_raw_parts_mut(target, data.len()).copy_from_slice(data);
+    buffer.Unlock()?;
+    buffer.SetCurrentLength(data.len() as u32)?;
+    let sample = MFCreateSample()?;
+    sample.AddBuffer(&buffer)?;
+    sample.SetSampleTime(at * SECOND / RATE)?;
+    sample.SetSampleDuration(GRID * SECOND / RATE)?;
+    Ok(sample)
+}
+// 取出变换器里所有已完成的输出。
+unsafe fn collect(mft: &IMFTransform, info: &mut MFT_OUTPUT_STREAM_INFO, mut take: impl FnMut(&[u8])) -> Result<()> {
+    loop {
+        match transform_into(mft, 0, info, 8192) {
+            Ok(sample) => {
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let (mut data, mut n) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut data, None, Some(&mut n))?;
+                take(slice::from_raw_parts(data, n as usize));
+                buffer.Unlock()?;
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                mft.SetOutputType(0, &pcm_type()?, 0)?;
+                *info = mft.GetOutputStreamInfo(0)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// 录制时的连续编码器，从某一格开始，逐格送入。
+struct Press {
+    mft: IMFTransform,
+    info: MFT_OUTPUT_STREAM_INFO,
+    config: Arc<[u8]>,
+    fed: i64,
+    done: i64,
+    quiet: i64,
+}
+// 系统的音频变换器可以在任意多线程套间的线程上使用，访问由外层的锁保证互斥。
+unsafe impl Send for Press {}
+impl Press {
+    unsafe fn new(at: i64) -> Result<Self> {
+        let mft: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)?;
+        mft.SetInputType(0, &pcm_type()?, 0)?;
+        mft.SetOutputType(0, &aac_type()?, 0)?;
+        // 用户数据为 HEAACWAVEINFO 的后 12 字节，其后是 AudioSpecificConfig。
+        let current = mft.GetOutputCurrentType(0)?;
+        let mut blob = vec![0u8; current.GetBlobSize(&MF_MT_USER_DATA)? as usize];
+        current.GetBlob(&MF_MT_USER_DATA, &mut blob, None)?;
+        if blob.len() < 14 {
+            return Err(Error::new(E_FAIL, "音频编码器不可用"));
+        }
+        let info = mft.GetOutputStreamInfo(0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        Ok(Self { mft, info, config: blob.into(), fed: at, done: at, quiet: 0 })
+    }
+    unsafe fn feed(&mut self, pcm: &[i16], out: &mut VecDeque<(i64, Arc<[u8]>)>) -> Result<()> {
+        let data = slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), size_of_val(pcm));
+        self.mft.ProcessInput(0, &bytes_sample(data, self.fed * GRID)?, 0)?;
+        self.fed += 1;
+        self.pull(out)
+    }
+    unsafe fn pull(&mut self, out: &mut VecDeque<(i64, Arc<[u8]>)>) -> Result<()> {
+        let done = &mut self.done;
+        collect(&self.mft, &mut self.info, |data| {
+            out.push_back((*done, data.into()));
+            *done += 1;
+        })
+    }
+    unsafe fn finish(mut self, out: &mut VecDeque<(i64, Arc<[u8]>)>) -> Result<()> {
+        self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+        self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        self.pull(out)
+    }
+}
+
+// 解码要从前面几格开始热身，AAC 相邻的包彼此重叠。
+const LEAD: i64 = 3;
+struct Unpress {
+    mft: IMFTransform,
+    info: MFT_OUTPUT_STREAM_INFO,
+}
+unsafe impl Send for Unpress {}
+impl Unpress {
+    unsafe fn new(config: &[u8]) -> Result<Self> {
+        let mft: IMFTransform = CoCreateInstance(&CLSID_MSAACDecMFT, None, CLSCTX_INPROC_SERVER)?;
+        let input = aac_type()?;
+        input.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+        input.SetBlob(&MF_MT_USER_DATA, config)?;
+        mft.SetInputType(0, &input, 0)?;
+        mft.SetOutputType(0, &pcm_type()?, 0)?;
+        let info = mft.GetOutputStreamInfo(0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        Ok(Self { mft, info })
+    }
+    // 解码一串连续的包，返回首尾相接的采样。
+    unsafe fn run(&mut self, packets: &[(i64, Arc<[u8]>)]) -> Result<Vec<i16>> {
+        self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
+        self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        let mut out = Vec::with_capacity(packets.len() * BLOCK);
+        let mut take = |data: &[u8]| out.extend(data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        for (at, data) in packets {
+            self.mft.ProcessInput(0, &bytes_sample(data, at * GRID)?, 0)?;
+            collect(&self.mft, &mut self.info, &mut take)?;
+        }
+        self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+        self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        collect(&self.mft, &mut self.info, &mut take)?;
+        Ok(out)
+    }
+}
+
+// 读取时每次解开一小页（约 0.17 秒），留几页备用。倒放会在相距较远的两处交替读取。
+const PAGE: i64 = 8;
+const PAGES: usize = 6;
 struct Reader {
     track: Track,
-    slot: i64,
-    index: Option<usize>,
+    decoder: Option<Unpress>,
+    pages: VecDeque<(i64, Option<Vec<i16>>)>,
 }
 impl Reader {
     fn new(track: Track) -> Self {
-        Self { track, slot: i64::MIN, index: None }
+        Self { track, decoder: None, pages: VecDeque::new() }
     }
     fn at(&mut self, n: i64) -> [f32; 2] {
-        let slot = n.div_euclid(SLOT);
-        if slot != self.slot {
-            self.slot = slot;
-            self.index = self.track.0.binary_search_by_key(&slot, |b| b.0).ok();
-        }
-        let Some(i) = self.index else { return [0.; 2] };
-        let k = n.rem_euclid(SLOT) as usize * 2;
-        let data = &self.track.0[i].1;
+        const SPAN: i64 = GRID * PAGE;
+        let page = n.div_euclid(SPAN);
+        let i = match self.pages.iter().position(|p| p.0 == page) {
+            Some(i) => i,
+            None => {
+                if self.pages.len() == PAGES {
+                    self.pages.pop_front();
+                }
+                let data = self.load(page);
+                self.pages.push_back((page, data));
+                self.pages.len() - 1
+            }
+        };
+        let Some(data) = &self.pages[i].1 else { return [0.; 2] };
+        let k = n.rem_euclid(SPAN) as usize * 2;
         [data[k] as f32, data[k + 1] as f32]
+    }
+    fn load(&mut self, page: i64) -> Option<Vec<i16>> {
+        let (first, last) = (page * PAGE, (page + 1) * PAGE);
+        let within = |list: &[(i64, Arc<[u8]>)], a: i64, b: i64| {
+            list.partition_point(|p| p.0 < a)..list.partition_point(|p| p.0 < b)
+        };
+        let range = within(&self.track.packets, first - LEAD, last + 1);
+        let raw: Vec<_> = self.track.raw.iter().filter(|b| (first..last).contains(&b.0)).cloned().collect();
+        if range.is_empty() && raw.is_empty() {
+            return None;
+        }
+        let mut page = vec![0i16; BLOCK * PAGE as usize];
+        let packets = self.track.packets[range].to_vec();
+        for run in packets.chunk_by(|a, b| a.0 + 1 == b.0) {
+            if self.decoder.is_none() {
+                self.decoder = unsafe { Unpress::new(&self.track.config) }.ok();
+            }
+            let Some(pcm) = self.decoder.as_mut().and_then(|d| unsafe { d.run(run) }.ok()) else { continue };
+            for (i, block) in pcm.chunks_exact(BLOCK).enumerate() {
+                let slot = run[0].0 + i as i64;
+                if (first..last).contains(&slot) && i < run.len() {
+                    page[(slot - first) as usize * BLOCK..][..BLOCK].copy_from_slice(block);
+                }
+            }
+        }
+        for (slot, block) in raw {
+            page[(slot - first) as usize * BLOCK..][..BLOCK].copy_from_slice(&block);
+        }
+        Some(page)
     }
 }
 
 // 录制中的环形缓存。
 pub struct Tape {
-    slots: VecDeque<(i64, Arc<[i16]>)>,
+    packets: VecDeque<(i64, Arc<[u8]>)>,
+    raw: VecDeque<(i64, Arc<[i16]>)>,
+    config: Arc<[u8]>,
+    press: Option<Press>,
+    // 系统没有音频编码器时，保留原始采样。
+    plain: bool,
     open: Vec<i16>,
     slot: i64,
     cursor: i64,
@@ -83,12 +274,24 @@ pub struct Tape {
 impl Tape {
     pub fn new(seconds: u32) -> Self {
         Self {
-            slots: VecDeque::new(),
+            packets: VecDeque::new(),
+            raw: VecDeque::new(),
+            config: Arc::from([]),
+            press: None,
+            plain: false,
             open: vec![0; BLOCK],
             slot: i64::MIN,
             cursor: i64::MIN / 2,
             keep: (seconds as i64 + 2) * RATE,
         }
+    }
+    #[cfg(test)]
+    fn plain(seconds: u32) -> Self {
+        Self { plain: true, ..Self::new(seconds) }
+    }
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.packets.iter().map(|p| p.1.len() + 40).sum::<usize>() + self.raw.len() * (BLOCK * 2 + 40)
     }
     // at 为首个采样的时刻。相邻数据包的时间戳会有细微抖动，误差不大时直接首尾相接，避免爆音。
     pub fn write(&mut self, at: i64, pcm: &[i16]) {
@@ -96,16 +299,16 @@ impl Tape {
         if (at - self.cursor).abs() < RATE / 50 {
             at = self.cursor;
         } else if self.slot != i64::MIN {
-            at = at.max(self.slot * SLOT);
+            at = at.max(self.slot * GRID);
         }
         let mut rest = pcm;
         while !rest.is_empty() {
-            let slot = at.div_euclid(SLOT);
+            let slot = at.div_euclid(GRID);
             if slot != self.slot {
                 self.close();
                 self.slot = slot;
             }
-            let from = at.rem_euclid(SLOT) as usize * 2;
+            let from = at.rem_euclid(GRID) as usize * 2;
             let n = rest.len().min(BLOCK - from);
             self.open[from..from + n].copy_from_slice(&rest[..n]);
             rest = &rest[n..];
@@ -118,30 +321,95 @@ impl Tape {
         self.open.iter().any(|v| v.unsigned_abs() > 2).then(|| (self.slot, Arc::from(self.open.as_slice())))
     }
     fn close(&mut self) {
-        if let Some(block) = self.pending() {
-            self.slots.push_back(block);
+        if self.slot == i64::MIN {
+            return;
+        }
+        let block = self.pending();
+        if !self.plain && unsafe { self.compress(block.is_none()) }.is_err() {
+            // 编码器出错后不再使用，已压缩的部分仍然有效。
+            self.plain = true;
+            self.press = None;
+        }
+        self.raw.extend(block);
+        // 压缩包已经覆盖到的原始采样可以丢掉，多留两格给解码器收尾。
+        if let Some(p) = &self.press {
+            let done = p.done - 2;
+            while self.raw.front().is_some_and(|b| b.0 < done) && !self.plain {
+                self.raw.pop_front();
+            }
         }
         self.open.fill(0);
     }
+    unsafe fn compress(&mut self, silent: bool) -> Result<()> {
+        if let Some(p) = &mut self.press {
+            let gap = self.slot - p.fed;
+            if (1..=QUIET).contains(&gap) {
+                let blank = [0i16; BLOCK];
+                for _ in 0..gap {
+                    p.feed(&blank, &mut self.packets)?;
+                }
+                p.quiet += gap;
+            }
+            if gap != 0 && self.slot != p.fed || p.quiet >= QUIET {
+                self.rest()?;
+            }
+        }
+        if self.press.is_none() {
+            if silent {
+                return Ok(());
+            }
+            // 刚停下就又有声音时，上一段收尾的静音会与新的开头重叠，去掉重叠的部分，格号才始终递增。
+            while self.packets.back().is_some_and(|b| b.0 >= self.slot - 2) {
+                self.packets.pop_back();
+            }
+            // 解码器要靠前一个包才能还原后一个，先送两格静音垫底。
+            let mut p = Press::new(self.slot - 2)?;
+            for _ in 0..2 {
+                p.feed(&[0; BLOCK], &mut self.packets)?;
+            }
+            self.config = p.config.clone();
+            self.press = Some(p);
+        }
+        let p = self.press.as_mut().unwrap();
+        p.quiet = if silent { p.quiet + 1 } else { 0 };
+        p.feed(&self.open, &mut self.packets)
+    }
+    unsafe fn rest(&mut self) -> Result<()> {
+        match self.press.take() {
+            Some(p) => p.finish(&mut self.packets),
+            None => Ok(()),
+        }
+    }
     pub fn clear(&mut self) {
-        self.slots = VecDeque::new();
+        self.packets = VecDeque::new();
+        self.raw = VecDeque::new();
+        self.press = None;
         self.open.fill(0);
+        self.slot = i64::MIN;
     }
     pub fn expire(&mut self, t: i64) {
         let cutoff = sample_at(t) - self.keep;
         // 静音后可能再也没有新包来封存最后一块。
-        if self.slot != i64::MIN && (self.slot + 1) * SLOT < cutoff {
+        if self.slot != i64::MIN && (self.slot + 1) * GRID < cutoff {
             self.open.fill(0);
             self.slot = i64::MIN;
         }
-        while self.slots.front().is_some_and(|b| (b.0 + 1) * SLOT < cutoff) {
-            self.slots.pop_front();
+        let cut = cutoff.div_euclid(GRID);
+        while self.packets.front().is_some_and(|b| b.0 + 1 < cut) {
+            self.packets.pop_front();
+        }
+        while self.raw.front().is_some_and(|b| b.0 + 1 < cut) {
+            self.raw.pop_front();
         }
     }
     pub fn snapshot(&mut self, start: i64, end: i64) -> Track {
         self.expire(end);
-        let last = sample_at(end).div_euclid(SLOT);
-        let mut track = Track(self.slots.iter().cloned().chain(self.pending()).filter(|b| b.0 <= last).collect());
+        let last = sample_at(end).div_euclid(GRID);
+        let mut track = Track {
+            packets: self.packets.iter().filter(|b| b.0 <= last + 1).cloned().collect(),
+            raw: self.raw.iter().cloned().chain(self.pending()).filter(|b| b.0 <= last).collect(),
+            config: self.config.clone(),
+        };
         track.trim(start);
         track
     }
@@ -274,6 +542,7 @@ impl Worker {
         let flag = stop.clone();
         let thread = thread::Builder::new().name(name.into()).spawn(move || {
             let Ok(_com) = Apartment::init() else { return };
+            let _media = Media::init();
             while !flag.load(Ordering::Relaxed) {
                 let _ = work(&flag);
                 for _ in 0..20 {
@@ -316,8 +585,8 @@ pub type Glide = fn(f64) -> (f64, f64);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
     Silent,
-    // 片段零秒对应的时刻。
-    Forward(i64),
+    // 片段零秒对应的时刻，以及播放速度。
+    Forward(i64, f64),
     // 倒流开始与结束的时刻。
     Rewind(i64, i64),
 }
@@ -392,7 +661,11 @@ impl Mixer {
     fn sample(&mut self, motion: Motion, tau: i64) -> [f32; 2] {
         match motion {
             Motion::Silent => [0.; 2],
-            Motion::Forward(start) => {
+            Motion::Forward(start, rate) if rate != 1. => {
+                let p = (tau - sample_at(start)) as f64 * rate;
+                if p >= 0. && p < self.length as f64 { self.read(p) } else { [0.; 2] }
+            }
+            Motion::Forward(start, _) => {
                 let n = tau - sample_at(start);
                 if (0..self.length).contains(&n) {
                     self.reader.at(self.first + n)
@@ -519,79 +792,29 @@ pub fn encode(clip: &Clip) -> Result<Option<Aac>> {
     unsafe { compress(clip).map(Some) }
 }
 unsafe fn compress(clip: &Clip) -> Result<Aac> {
-    let mft: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)?;
-    let kind = |sub, bytes: u32| -> Result<IMFMediaType> {
-        let ty = MFCreateMediaType()?;
-        ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-        ty.SetGUID(&MF_MT_SUBTYPE, sub)?;
-        ty.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        ty.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE as u32)?;
-        ty.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-        ty.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes)?;
-        Ok(ty)
-    };
-    let input = kind(&MFAudioFormat_PCM, RATE as u32 * 4)?;
-    input.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-    mft.SetInputType(0, &input, 0)?;
-    let output = kind(&MFAudioFormat_AAC, 24_000)?;
-    mft.SetOutputType(0, &output, 0)?;
-    // 用户数据为 HEAACWAVEINFO 的后 12 字节，其后是 AudioSpecificConfig。
-    let current = mft.GetOutputCurrentType(0)?;
-    let mut blob = vec![0u8; current.GetBlobSize(&MF_MT_USER_DATA)? as usize];
-    current.GetBlob(&MF_MT_USER_DATA, &mut blob, None)?;
-    if blob.len() < 14 {
-        return Err(Error::new(E_FAIL, "音频编码器不可用"));
-    }
-    let info = mft.GetOutputStreamInfo(0)?;
-    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+    let mut press = Press::new(0)?;
     let samples = sample_at(clip.duration());
     let first = sample_at(clip.start);
     let mut reader = Reader::new(clip.sound.clone());
-    let mut packets = Vec::with_capacity((samples / PACKET as i64) as usize + 3);
-    let drain = |packets: &mut Vec<Vec<u8>>| -> Result<()> {
-        loop {
-            match transform_into(&mft, 0, &info, 8192) {
-                Ok(sample) => {
-                    let buffer = sample.ConvertToContiguousBuffer()?;
-                    let (mut data, mut n) = (std::ptr::null_mut(), 0);
-                    buffer.Lock(&mut data, None, Some(&mut n))?;
-                    packets.push(slice::from_raw_parts(data, n as usize).to_vec());
-                    buffer.Unlock()?;
-                }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
-                Err(e) => return Err(e),
-            }
-        }
-    };
+    let mut packets = VecDeque::with_capacity((samples / GRID) as usize + 3);
+    let mut block = [0i16; BLOCK];
     let mut at = 0;
     while at < samples {
-        let n = (samples - at).min(PACKET as i64 * 8);
-        let buffer = MFCreateMemoryBuffer(n as u32 * 4)?;
-        let mut data = std::ptr::null_mut();
-        buffer.Lock(&mut data, None, None)?;
-        for (i, out) in slice::from_raw_parts_mut(data.cast::<i16>(), n as usize * 2).chunks_exact_mut(2).enumerate() {
-            let v = reader.at(first + at + i as i64);
+        for (i, out) in block.chunks_exact_mut(2).enumerate() {
+            let n = at + i as i64;
+            let v = if n < samples { reader.at(first + n) } else { [0.; 2] };
             out[0] = v[0] as i16;
             out[1] = v[1] as i16;
         }
-        buffer.Unlock()?;
-        buffer.SetCurrentLength(n as u32 * 4)?;
-        let sample = MFCreateSample()?;
-        sample.AddBuffer(&buffer)?;
-        sample.SetSampleTime(at * SECOND / RATE)?;
-        sample.SetSampleDuration(n * SECOND / RATE)?;
-        mft.ProcessInput(0, &sample, 0)?;
-        drain(&mut packets)?;
-        at += n;
+        press.feed(&block, &mut packets)?;
+        at += GRID;
     }
-    mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-    mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
-    drain(&mut packets)?;
+    let config = press.config[12..].to_vec();
+    press.finish(&mut packets)?;
     if packets.is_empty() {
         return Err(Error::new(E_FAIL, "音频编码没有输出"));
     }
-    Ok(Aac { config: blob[12..].to_vec(), packets })
+    Ok(Aac { config, packets: packets.into_iter().map(|p| p.1.to_vec()).collect() })
 }
 
 #[cfg(test)]
@@ -602,7 +825,7 @@ mod tests {
         (u, 1.)
     }
     fn clip(seconds: i64, wave: impl Fn(i64) -> i16) -> Clip {
-        let mut tape = Tape::new(60);
+        let mut tape = Tape::plain(60);
         let pcm: Vec<i16> = (0..seconds * RATE).flat_map(|n| [wave(n); 2]).collect();
         for (i, part) in pcm.chunks(960).enumerate() {
             // 时间戳带有抖动，录下来仍应首尾相接。
@@ -619,10 +842,10 @@ mod tests {
         let first = sample_at(c.start);
         assert!((0..2 * RATE).all(|n| r.at(first + n)[0] == (n % 30_000 + 9) as f32));
         assert!(clip(2, |_| 0).sound.is_empty());
-        let mut tape = Tape::new(60);
+        let mut tape = Tape::plain(60);
         tape.write(0, &[5; 960]);
         tape.write(70 * SECOND, &[6; 960]);
-        assert_eq!(tape.snapshot(0, 70 * SECOND).0.len(), 1);
+        assert_eq!(tape.snapshot(0, 70 * SECOND).raw.len(), 1);
         tape.clear();
         assert!(tape.snapshot(0, 70 * SECOND).is_empty());
     }
@@ -635,7 +858,7 @@ mod tests {
         tape.expire(70 * SECOND);
         assert!(tape.pending().is_none());
         tape.write(71 * SECOND, &[6; 960]);
-        assert_eq!(tape.slots.len(), 0);
+        assert_eq!(tape.raw.len(), 0);
         assert!(tape.pending().is_some());
     }
     #[test]
@@ -644,10 +867,71 @@ mod tests {
         let mut m = Mixer::new(&c, linear);
         let start = 400 * SECOND;
         for n in [0, 1, 4799, 4800, 47_999] {
-            assert_eq!(m.sample(Motion::Forward(start), sample_at(start) + n)[0], (n % 20_000) as f32);
+            assert_eq!(m.sample(Motion::Forward(start, 1.), sample_at(start) + n)[0], (n % 20_000) as f32);
         }
-        assert_eq!(m.sample(Motion::Forward(start), sample_at(start) + RATE)[0], 0.);
+        assert_eq!(m.sample(Motion::Forward(start, 1.), sample_at(start) + RATE)[0], 0.);
         assert_eq!(m.sample(Motion::Silent, sample_at(start) + 100)[0], 0.);
+    }
+    #[test]
+    fn slow_playback_stretches_the_recording() {
+        let c = clip(1, |n| (n / 4) as i16);
+        let mut m = Mixer::new(&c, linear);
+        let start = 400 * SECOND;
+        let v = m.sample(Motion::Forward(start, 0.5), sample_at(start) + 20_000)[0];
+        assert!((v - 2500.).abs() < 2.);
+        assert_eq!(m.sample(Motion::Forward(start, 2.), sample_at(start) + 24_001)[0], 0.);
+    }
+    // 压缩后再解开，位置必须与原来逐个采样对齐，页与页之间不能断开。
+    #[test]
+    fn compressed_sound_stays_aligned() {
+        let _com = Apartment::init().unwrap();
+        let _media = Media::init().unwrap();
+        // 扫频信号，错开几个采样就会明显不同。
+        let wave = |n: i64| {
+            let t = n as f64 / RATE as f64;
+            ((t * (300. + 160. * t) * std::f64::consts::TAU).sin() * 9000.) as i16
+        };
+        let mut tape = Tape::new(60);
+        let write = |tape: &mut Tape, from: i64, to: i64| {
+            for a in (from..to).step_by(480) {
+                let pcm: Vec<i16> = (a..a + 480).flat_map(|n| [wave(n); 2]).collect();
+                tape.write(a * 625 / 3 + 1, &pcm);
+            }
+        };
+        // 中间静音 3 秒，编码器会停下再重新开始。
+        write(&mut tape, 480 * 3, RATE * 4);
+        write(&mut tape, RATE * 7, RATE * 9);
+        assert!(!tape.plain && tape.bytes() < 220_000, "{}", tape.bytes());
+        let mut r = Reader::new(tape.snapshot(0, 9 * SECOND));
+        let mut error = |from: i64, to: i64, shift: i64| {
+            let (mut e, mut p) = (0f64, 0f64);
+            for n in from..to {
+                let (a, b) = (r.at(n)[0] as f64, wave(n + shift) as f64);
+                (e, p) = (e + (a - b).powi(2), p + b * b);
+            }
+            (e / p).sqrt()
+        };
+        for (a, b) in [(1440, 9000), (RATE, RATE * 3), (RATE * 4 - 9000, RATE * 4 - 10), (RATE * 7, RATE * 7 + 9000), (RATE * 9 - 9000, RATE * 9 - 10)] {
+            assert!(error(a, b, 0) < 0.05, "{a}..{b} {:.3}", error(a, b, 0));
+        }
+        assert!((RATE * 5..RATE * 6).all(|n| r.at(n)[0].abs() < 4.));
+    }
+    // 安静约 1 秒时编码器刚好停下，此时马上又有声音，格号仍须逐个递增。
+    #[test]
+    fn sound_may_return_just_as_the_encoder_rests() {
+        let _com = Apartment::init().unwrap();
+        let _media = Media::init().unwrap();
+        for quiet in QUIET - 2..QUIET + 5 {
+            let mut tape = Tape::new(60);
+            for i in 0..quiet + 60 {
+                let loud = i < 30 || i >= 30 + quiet;
+                let pcm = vec![if loud { 4000 } else { 0 }; BLOCK];
+                // 用时刻反推的采样序号可能差一个，多加一点避免取整落到前一格。
+                tape.write(i * GRID * 625 / 3 + 1, &pcm);
+            }
+            let slots: Vec<_> = tape.packets.iter().map(|p| p.0).collect();
+            assert!(!tape.plain && slots.windows(2).all(|w| w[0] < w[1]), "{quiet} {slots:?}");
+        }
     }
     #[test]
     fn rewind_reads_backwards() {

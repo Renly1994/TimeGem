@@ -1,8 +1,8 @@
 use crate::{
     audio::{Listener, Tape},
-    codec::{Apartment, Encoder, Media, Signal},
+    codec::{switchable, Apartment, Encoder, Media, Signal},
     gpu::Device,
-    video::{now, Buffer, Clip, Meter, Profile, SECOND},
+    video::{compatible, now, Buffer, Clip, Meter, Profile, SECOND},
 };
 use std::{
     sync::{
@@ -32,6 +32,16 @@ struct State {
     buffer: Option<Buffer>,
     device: Option<ID3D11Device>,
     failure: Option<String>,
+    // 应录而没来得及录的帧数，以及当前实际采用的帧率。
+    lost: u64,
+    rate: u32,
+}
+// 性能面板用到的数字。
+#[derive(Clone, Copy, Default)]
+pub struct Load {
+    pub frames: u64,
+    pub lost: u64,
+    pub rate: u32,
 }
 pub struct Recorder {
     state: Arc<Mutex<State>>,
@@ -75,6 +85,11 @@ impl Recorder {
         clip.sound = self.tape.lock().unwrap().snapshot(clip.start, clip.end);
         clip
     }
+    pub fn load(&self) -> Load {
+        let mut state = self.state.lock().unwrap();
+        let m = state.buffer.as_mut().map(|r| r.meter(now())).unwrap_or_default();
+        Load { frames: m.frames, lost: state.lost, rate: state.rate }
+    }
     pub fn device(&self) -> Option<ID3D11Device> {
         self.state.lock().unwrap().device.clone()
     }
@@ -88,6 +103,76 @@ impl Drop for Recorder {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+// 定期检查录制是否吃力，决定是否降低帧率或限制码率。
+struct Watch {
+    began: i64,
+    bytes: usize,
+    lost: u64,
+    strikes: u32,
+    heavy: u32,
+    // 过了这个时刻，再试着恢复原来的帧率与编码方式。
+    relax: i64,
+    reopened: (i64, u32),
+}
+#[derive(Debug, PartialEq)]
+enum Advice {
+    Keep,
+    Cap(bool),
+    Rate(u32),
+}
+impl Watch {
+    const PERIOD: i64 = 5 * SECOND;
+    const REST: i64 = 600 * SECOND;
+    fn new(t: i64) -> Self {
+        Self { began: t, bytes: 0, lost: 0, strikes: 0, heavy: 0, relax: 0, reopened: (0, 0) }
+    }
+    fn check(&mut self, t: i64, rate: u32, p: Profile, capped: bool) -> Advice {
+        let span = t - self.began;
+        if span < Self::PERIOD {
+            return Advice::Keep;
+        }
+        let bits = self.bytes as f64 * 8. * SECOND as f64 / span as f64;
+        let share = self.lost as f64 * SECOND as f64 / span as f64 / rate as f64;
+        (self.began, self.bytes, self.lost) = (t, 0, 0);
+        // 连续两轮都吃力才算数，偶尔卡一下不降。
+        self.strikes = if share > 0.2 { self.strikes + 1 } else { 0 };
+        self.heavy = if !capped && bits > p.bitrate() as f64 * 1.3 { self.heavy + 1 } else { 0 };
+        if self.strikes >= 2 {
+            self.strikes = 0;
+            let lower = match rate {
+                31.. => 30,
+                21..=30 => 20,
+                _ => return Advice::Keep,
+            };
+            self.relax = t + Self::REST;
+            return Advice::Rate(lower);
+        }
+        if self.heavy >= 2 {
+            self.heavy = 0;
+            self.relax = t + Self::REST;
+            return Advice::Cap(true);
+        }
+        if self.relax != 0 && t > self.relax {
+            if rate < p.fps() {
+                return Advice::Rate(p.fps());
+            }
+            self.relax = 0;
+            if capped {
+                return Advice::Cap(false);
+            }
+        }
+        Advice::Keep
+    }
+    // 编码器出错时可以就地重开，一分钟内最多三次。
+    fn may_reopen(&mut self, t: i64) -> bool {
+        if t - self.reopened.0 > 60 * SECOND {
+            self.reopened = (t, 0);
+        }
+        self.reopened.1 += 1;
+        self.reopened.1 <= 3
     }
 }
 
@@ -127,15 +212,16 @@ unsafe fn run(
         return Err(Error::new(E_FAIL, "系统不支持屏幕捕获"));
     }
     let item = source(id)?;
-    let size = item.Size()?;
+    let mut size = item.Size()?;
     if size.Width <= 0 || size.Height <= 0 {
         return Err(Error::new(E_FAIL, "显示器不可用"));
     }
     let input = (size.Width as u32, size.Height as u32);
     let out = profile.size(input.0, input.1);
     let g = Device::new()?;
-    let proc = g.processor(input, out, profile.fps(), true)?;
-    let mut enc = Encoder::open(&g, out, profile, tx)?;
+    let mut proc = g.processor(input, out, profile.fps(), true)?;
+    let flexible = switchable(&g, out, profile);
+    let mut enc = Encoder::open(&g, out, profile, tx, 0, !flexible)?;
     // 采集保留两个待取画面，转换纹理只在真正用到时分配。
     let device = g.capture_device()?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
@@ -146,7 +232,8 @@ unsafe fn run(
     )?;
     let session = pool.CreateCaptureSession(&item)?;
     request_borderless(&session);
-    let interval = SECOND / profile.fps() as i64;
+    let mut rate = profile.fps();
+    let mut interval = SECOND / rate as i64;
     let _ = session.SetMinUpdateInterval(TimeSpan { Duration: interval * 94 / 100 });
     let notice = tx.clone();
     let frame_token = pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
@@ -162,14 +249,21 @@ unsafe fn run(
         let mut state = shared.lock().unwrap();
         state.device = Some(g.d3d.clone());
         state.buffer = Some(Buffer::new(profile, out.0, out.1));
+        state.rate = rate;
     }
     let mut slots = Vec::new();
     let mut next = 0usize;
     let mut inputs = 0usize;
     let mut queued = 0usize;
     let mut pending = false;
+    let mut reopen = None;
+    let mut fresh = true;
+    let mut stalled = 0;
     let (mut due, mut last, mut key) = (0, -SECOND, -SECOND);
     let base = now();
+    let mut watch = Watch::new(base);
+    let mut blocked = None;
+    let mut header: Vec<u8> = Vec::new();
     session.StartCapture()?;
     let result = (|| -> Result<()> {
         loop {
@@ -191,26 +285,69 @@ unsafe fn run(
                 match event {
                     Signal::Closed => return Err(Error::new(E_ABORT, "显示器已断开")),
                     Signal::Stop => return Ok(()),
-                    Signal::Fault(code) => return Err(Error::from_hresult(code)),
+                    Signal::Fault(id, code) if id == enc.id => {
+                        if !watch.may_reopen(now()) {
+                            return Err(Error::from_hresult(code));
+                        }
+                        reopen = Some(enc.capped);
+                    }
                     Signal::Frame => pending = true,
-                    Signal::Need => inputs += 1,
-                    Signal::Output => {
+                    Signal::Need(id) if id == enc.id => inputs += 1,
+                    Signal::Output(id) if id == enc.id => {
                         if let Some(frame) = enc.read()? {
                             queued = queued.saturating_sub(1);
+                            watch.bytes += frame.data.len();
+                            if frame.key && fresh {
+                                // 换过编码器后的第一个关键帧：参数与之前不同就不能放进同一段。
+                                if !header.is_empty() && !compatible(&header, &frame.data) {
+                                    return Err(Error::new(E_ABORT, "编码器参数已变化"));
+                                }
+                                header = frame.data[..frame.data.len().min(256)].to_vec();
+                                fresh = false;
+                            }
                             let mut guard = shared.lock().unwrap();
                             if !guard.buffer.as_mut().unwrap().push(base + frame.time, frame.key, frame.data) {
                                 return Err(Error::new(E_OUTOFMEMORY, "回录缓存已达到安全上限"));
                             }
                         }
                     }
+                    // 已经换掉的编码器迟到的通知。
+                    Signal::Need(_) | Signal::Output(_) | Signal::Fault(..) => {}
                 }
+            }
+            let t = now();
+            match watch.check(t, rate, profile, enc.capped) {
+                Advice::Keep => {}
+                // 画面持续很复杂，改用固定码率，以免缓存装不下选定的时长。
+                Advice::Cap(on) if flexible => reopen = Some(on),
+                Advice::Cap(_) => {}
+                Advice::Rate(value) => {
+                    rate = value;
+                    interval = SECOND / rate as i64;
+                    let _ = session.SetMinUpdateInterval(TimeSpan { Duration: interval * 94 / 100 });
+                    shared.lock().unwrap().rate = rate;
+                }
+            }
+            if let Some(capped) = reopen.take() {
+                enc = Encoder::open(&g, out, profile, tx, enc.id.wrapping_add(1), capped)?;
+                (inputs, queued, key, fresh) = (0, 0, -SECOND, true);
+                slots.clear();
+                next = 0;
+                stalled = t;
+                continue;
             }
             if !pending {
                 continue;
             }
             if inputs == 0 || queued >= 3 {
-                if now() - base - last > 4 * SECOND {
-                    return Err(Error::new(E_ABORT, "编码器无响应，请切换省电档"));
+                if t >= due {
+                    blocked.get_or_insert(t);
+                }
+                if t - (base + last).max(stalled) > 4 * SECOND {
+                    if !watch.may_reopen(t) {
+                        return Err(Error::new(E_ABORT, "编码器无响应，请切换省电档"));
+                    }
+                    reopen = Some(enc.capped);
                 }
                 continue;
             }
@@ -228,7 +365,22 @@ unsafe fn run(
             }
             let current = frame.ContentSize()?;
             if current.Width != size.Width || current.Height != size.Height {
-                return Err(Error::new(E_ABORT, "屏幕尺寸已变化，请重新开启回录"));
+                // 游戏切换分辨率、旋转屏幕：录像尺寸不变，新画面按比例居中，之前的内容照常保留。
+                frame.Close()?;
+                if current.Width <= 0 || current.Height <= 0 {
+                    return Err(Error::new(E_ABORT, "显示器不可用"));
+                }
+                size = current;
+                proc = g.processor((size.Width as u32, size.Height as u32), out, profile.fps(), true)?;
+                slots.clear();
+                next = 0;
+                pool.Recreate(&device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
+                continue;
+            }
+            if let Some(since) = blocked.take() {
+                let lost = ((now() - since) / interval) as u64;
+                watch.lost += lost;
+                shared.lock().unwrap().lost += lost;
             }
             let wall = now();
             let mut t = (frame.SystemRelativeTime()?.Duration - base).clamp(0, wall - base);
@@ -263,4 +415,41 @@ unsafe fn run(
     let _ = session.Close();
     let _ = pool.Close();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::SMOOTH;
+    #[test]
+    fn load_is_reduced_only_when_it_persists() {
+        let p = Profile { quality: SMOOTH, seconds: 60 };
+        let mut w = Watch::new(0);
+        let mut at = 0;
+        let mut round = |w: &mut Watch, lost, bytes, rate, capped| {
+            at += Watch::PERIOD;
+            (w.lost, w.bytes) = (lost, bytes);
+            w.check(at, rate, p, capped)
+        };
+        assert_eq!(round(&mut w, 100, 0, 60, false), Advice::Keep);
+        assert_eq!(round(&mut w, 0, 0, 60, false), Advice::Keep);
+        assert_eq!(round(&mut w, 100, 0, 60, false), Advice::Keep);
+        assert_eq!(round(&mut w, 100, 0, 60, false), Advice::Rate(30));
+        let busy = 8_000_000;
+        assert_eq!(round(&mut w, 0, busy, 30, false), Advice::Keep);
+        assert_eq!(round(&mut w, 0, busy, 30, false), Advice::Cap(true));
+        for _ in 0..119 {
+            assert_eq!(round(&mut w, 0, busy, 30, true), Advice::Keep);
+        }
+        assert_eq!(round(&mut w, 0, 0, 30, true), Advice::Keep);
+        assert_eq!(round(&mut w, 0, 0, 30, true), Advice::Rate(60));
+        assert_eq!(round(&mut w, 0, 0, 60, true), Advice::Cap(false));
+    }
+    #[test]
+    fn a_broken_encoder_is_not_reopened_forever() {
+        let mut w = Watch::new(0);
+        assert!((0..3).all(|i| w.may_reopen(100 * SECOND + i)));
+        assert!(!w.may_reopen(101 * SECOND));
+        assert!(w.may_reopen(200 * SECOND));
+    }
 }

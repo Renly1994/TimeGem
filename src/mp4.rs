@@ -41,6 +41,7 @@ fn invalid() -> io::Error {
 
 // 返回声音是否完整写入。声音编码失败时仍保存画面。
 pub fn save(path: &Path, clip: &Clip) -> io::Result<bool> {
+    let clip = &crate::recut::clean(clip.clone());
     let sound = audio::encode(clip);
     let complete = sound.is_ok();
     let sound = sound.ok().flatten();

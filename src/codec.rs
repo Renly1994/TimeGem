@@ -1,6 +1,6 @@
 use crate::{
     gpu::{require, Device},
-    video::{Frame, Profile},
+    video::{compatible, Frame, Profile, SECOND},
 };
 use std::{
     mem::ManuallyDrop,
@@ -67,8 +67,9 @@ pub unsafe fn attr(count: u32) -> Result<IMFAttributes> {
     require(attr)
 }
 
-unsafe fn codec_value(api: &Option<ICodecAPI>, key: &GUID, v: u32, flag: bool) {
-    if let Some(api) = api {
+// 返回编码器是否接受了这项设置。
+unsafe fn codec_value(api: &Option<ICodecAPI>, key: &GUID, v: u32, flag: bool) -> bool {
+    api.as_ref().is_some_and(|api| {
         let mut var = VARIANT::default();
         let val = &mut *var.Anonymous.Anonymous;
         if flag {
@@ -78,18 +79,19 @@ unsafe fn codec_value(api: &Option<ICodecAPI>, key: &GUID, v: u32, flag: bool) {
             val.vt = VT_UI4;
             val.Anonymous.ulVal = v;
         }
-        let _ = api.SetValue(key, &var);
-    }
+        api.SetValue(key, &var).is_ok()
+    })
 }
 
 #[derive(Debug)]
 pub enum Signal {
     Frame,
-    Need,
-    Output,
+    // 编码器的通知带有编号。中途换过编码器后，旧编码器迟到的通知不再理会。
+    Need(u32),
+    Output(u32),
     Closed,
     Stop,
-    Fault(HRESULT),
+    Fault(u32, HRESULT),
 }
 
 // 编码器通知与新画面共用一条等待队列。没有新画面时整个采集线程休眠。
@@ -97,6 +99,7 @@ pub enum Signal {
 struct Callback {
     src: IMFMediaEventGenerator,
     tx: Sender<Signal>,
+    id: u32,
 }
 impl IMFAsyncCallback_Impl for Callback_Impl {
     fn GetParameters(&self, _: *mut u32, _: *mut u32) -> Result<()> {
@@ -108,9 +111,9 @@ impl IMFAsyncCallback_Impl for Callback_Impl {
             event.GetStatus()?.ok()?;
             let kind = event.GetType()?;
             let signal = if kind == METransformNeedInput.0 as u32 {
-                Some(Signal::Need)
+                Some(Signal::Need(self.id))
             } else if kind == METransformHaveOutput.0 as u32 {
-                Some(Signal::Output)
+                Some(Signal::Output(self.id))
             } else if kind == MEError.0 as u32 {
                 return Err(Error::from_hresult(E_FAIL));
             } else {
@@ -125,7 +128,7 @@ impl IMFAsyncCallback_Impl for Callback_Impl {
             self.src.BeginGetEvent(&this, None)
         };
         if let Err(e) = run() {
-            let _ = self.tx.send(Signal::Fault(e.code()));
+            let _ = self.tx.send(Signal::Fault(self.id, e.code()));
         }
         Ok(())
     }
@@ -163,6 +166,46 @@ pub struct Encoder {
     info: MFT_OUTPUT_STREAM_INFO,
     input: u32,
     output: u32,
+    pub id: u32,
+    // 是否按固定码率编码。否则按画面内容决定：静止时很省，复杂时多用。
+    pub capped: bool,
+}
+// 与固定码率相比清晰度基本一致，文字和滚动画面的体积只有几分之一。
+const QUALITY: u32 = 80;
+
+// 能否在录制中途切换码率方式：两种方式各编一帧，比较解码参数。
+// 有的显卡会改变参数，前后两段就无法放进同一个视频，这时始终使用固定码率。结果在本进程内不变。
+pub fn switchable(g: &Device, size: (u32, u32), p: Profile) -> bool {
+    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWN.get_or_init(|| unsafe {
+        let first = |capped: bool| -> Result<Arc<[u8]>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut enc = Encoder::open(g, size, p, &tx, 0, capped)?;
+            if enc.capped != capped {
+                return Err(Error::new(E_FAIL, "不支持按画质编码"));
+            }
+            let proc = g.processor(size, size, p.fps(), true)?;
+            let slot = g.surface(&proc, size.0, size.1)?;
+            let mut sent = false;
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(1)).map_err(|_| Error::from_hresult(E_FAIL))? {
+                    Signal::Need(_) if !sent => {
+                        sent = true;
+                        enc.submit(&slot.sample(0, SECOND / p.fps() as i64)?, true)?;
+                        enc.drain()?;
+                    }
+                    Signal::Output(_) => {
+                        if let Some(f) = enc.read()? {
+                            return Ok(f.data);
+                        }
+                    }
+                    Signal::Fault(_, code) => return Err(Error::from_hresult(code)),
+                    _ => {}
+                }
+            }
+        };
+        matches!((first(false), first(true)), (Ok(a), Ok(b)) if compatible(&a, &b))
+    })
 }
 
 impl Drop for Encoder {
@@ -175,7 +218,14 @@ impl Drop for Encoder {
 }
 
 impl Encoder {
-    pub unsafe fn open(g: &Device, size: (u32, u32), p: Profile, tx: &Sender<Signal>) -> Result<Self> {
+    pub unsafe fn open(
+        g: &Device,
+        size: (u32, u32),
+        p: Profile,
+        tx: &Sender<Signal>,
+        id: u32,
+        capped: bool,
+    ) -> Result<Self> {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
         let (mut list, mut count) = (ptr::null_mut(), 0);
@@ -224,6 +274,8 @@ impl Encoder {
                 mft,
                 input: 0,
                 output: 0,
+                id,
+                capped,
                 info: Default::default(),
             };
             match enc.setup(g, size, p, tx) {
@@ -240,12 +292,16 @@ impl Encoder {
         let _ = m.GetStreamIDs(std::slice::from_mut(&mut self.input), std::slice::from_mut(&mut self.output));
         m.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, g.manager.as_raw() as usize)?;
         codec_value(&self.controls, &CODECAPI_AVLowLatencyMode, 1, true);
-        codec_value(
-            &self.controls,
-            &CODECAPI_AVEncCommonRateControlMode,
-            eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
-            false,
-        );
+        let mode = |m: eAVEncCommonRateControlMode| {
+            codec_value(&self.controls, &CODECAPI_AVEncCommonRateControlMode, m.0 as u32, false)
+        };
+        // 不支持按画质编码的显卡，退回固定码率。
+        self.capped = self.capped
+            || !mode(eAVEncCommonRateControlMode_Quality)
+            || !codec_value(&self.controls, &CODECAPI_AVEncCommonQuality, QUALITY, false);
+        if self.capped {
+            mode(eAVEncCommonRateControlMode_UnconstrainedVBR);
+        }
         codec_value(&self.controls, &CODECAPI_AVEncCommonMeanBitRate, p.bitrate(), false);
         codec_value(&self.controls, &CODECAPI_AVEncMPVGOPSize, p.fps(), false);
         codec_value(&self.controls, &CODECAPI_AVEncMPVDefaultBPictureCount, 0, false);
@@ -262,7 +318,7 @@ impl Encoder {
         m.SetInputType(self.input, &input, 0)?;
         self.info = m.GetOutputStreamInfo(self.output)?;
         let src = m.cast::<IMFMediaEventGenerator>()?;
-        let cb: IMFAsyncCallback = Callback { src: src.clone(), tx: tx.clone() }.into();
+        let cb: IMFAsyncCallback = Callback { src: src.clone(), tx: tx.clone(), id: self.id }.into();
         src.BeginGetEvent(&cb, None)?;
         m.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         m.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
@@ -272,6 +328,9 @@ impl Encoder {
             codec_value(&self.controls, &CODECAPI_AVEncVideoForceKeyFrame, 1, false);
         }
         self.mft.ProcessInput(self.input, sample, 0)
+    }
+    pub unsafe fn drain(&self) -> Result<()> {
+        self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
     }
     pub unsafe fn read(&mut self) -> Result<Option<Frame>> {
         let sample = match transform_output(&self.mft, self.output, &self.info) {

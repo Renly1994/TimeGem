@@ -19,6 +19,7 @@ pub const REVIEW: PCWSTR = w!("TimeGemRust.Review.96D6");
 pub const OPEN: u32 = WM_APP + 11;
 pub const PICKED: u32 = WM_APP + 13;
 pub const UPDATED: u32 = WM_APP + 14;
+pub const TICK: u32 = WM_APP + 15;
 pub const OVERLAY: u32 = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
 pub type Ui<T> = Result<T, String>;
 
@@ -105,6 +106,104 @@ impl Drop for Window {
             DestroyWindow(self.0);
         }
     }
+}
+
+pub fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+// 本进程累计的 CPU 时间（100 纳秒）与独占内存。
+pub fn footprint() -> (i64, usize) {
+    use windows_sys::Win32::System::{ProcessStatus::*, Threading::*};
+    unsafe {
+        let mut f = [FILETIME::default(); 4];
+        let [a, b, c, d] = &mut f;
+        GetProcessTimes(GetCurrentProcess(), a, b, c, d);
+        let value = |f: &FILETIME| (f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64;
+        let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = std::mem::size_of_val(&m) as u32;
+        K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut m).cast(), size);
+        (value(&f[2]) + value(&f[3]), m.PrivateUsage)
+    }
+}
+
+// 每当屏幕刷新一次就通知窗口一次。窗口还没处理完上一次时不重复通知。
+pub struct Ticker {
+    state: std::sync::Arc<Beat>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+#[derive(Default)]
+struct Beat {
+    stop: std::sync::atomic::AtomicBool,
+    pending: std::sync::atomic::AtomicBool,
+    idle: std::sync::atomic::AtomicBool,
+}
+use std::sync::atomic::Ordering::Relaxed;
+impl Ticker {
+    pub fn start(window: HWND) -> Self {
+        let state = std::sync::Arc::new(Beat::default());
+        let (beat, window) = (state.clone(), window as isize);
+        let work = move || {
+            let mut posted = std::time::Instant::now();
+            while !beat.stop.load(Relaxed) {
+                let begin = std::time::Instant::now();
+                // 画面静止时不必跟随刷新率。
+                if beat.idle.load(Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                } else {
+                    unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+                    // 没有合成输出时会立即返回，避免空转。
+                    if begin.elapsed().as_micros() < 2500 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                // 弹出系统对话框时通知可能丢失，隔一会儿补发，画面才不会停住。
+                if !beat.pending.swap(true, Relaxed) || posted.elapsed().as_millis() > 300 {
+                    posted = std::time::Instant::now();
+                    unsafe { PostMessageW(window as HWND, TICK, 0, 0) };
+                }
+            }
+        };
+        Self { state, thread: std::thread::Builder::new().name("timegem-tick".into()).spawn(work).ok() }
+    }
+    pub fn done(&self, idle: bool) {
+        self.state.pending.store(false, Relaxed);
+        self.state.idle.store(idle, Relaxed);
+    }
+}
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// 前台窗口是否铺满了这块屏幕（全屏游戏、视频、演示）。桌面本身不算。
+pub unsafe fn covered(monitor: HMONITOR) -> bool {
+    let w = GetForegroundWindow();
+    if w.is_null() || MonitorFromWindow(w, MONITOR_DEFAULTTONULL) != monitor {
+        return false;
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(w, &mut pid);
+    let mut name = [0u16; 32];
+    let n = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    let class = String::from_utf16_lossy(&name[..n]);
+    if pid == std::process::id() || matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+        return false;
+    }
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as _, ..Default::default() };
+    let mut r = RECT::default();
+    let b = &mut mi;
+    GetMonitorInfoW(monitor, b) != 0
+        && GetWindowRect(w, &mut r) != 0
+        && r.left <= b.rcMonitor.left
+        && r.top <= b.rcMonitor.top
+        && r.right >= b.rcMonitor.right
+        && r.bottom >= b.rcMonitor.bottom
+        // 最大化的普通窗口在隐藏任务栏时也会铺满，但它带有标题栏。
+        && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION
 }
 
 pub fn videos() -> std::io::Result<PathBuf> {

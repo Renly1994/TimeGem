@@ -3,7 +3,8 @@ use crate::{
     audio::{Motion, Voice},
     codec::Media,
     paint::Canvas,
-    play::Player,
+    grab,
+    play::{Player, Thumbs, WORKLOAD},
     stage::{Scene, Stage},
     video::{now, Clip, SECOND},
     win::*,
@@ -76,6 +77,9 @@ fn closing(t: f32, short: f32) -> Scene {
     }
 }
 
+// 可选的播放速度。
+const SPEEDS: [f64; 5] = [0.25, 0.5, 1., 1.5, 2.];
+
 fn decode_error(e: windows::core::Error) -> String {
     format!("无法播放这段录像。{}（{:08X}）", e.message(), e.code().0)
 }
@@ -94,11 +98,14 @@ pub struct Review {
     // 先释放交换链和解码器，再销毁承载它们的窗口。
     stage: Stage,
     player: Player,
+    thumbs: Option<Thumbs>,
     _media: Media,
     voice: Voice,
     // 特效画布铺在最上层但不接收鼠标；screen 是与画面等大的透明输入层。
     canvas: Window,
     hud: Window,
+    // 进度条上方的缩略图。
+    peek: Option<(Window, Canvas, Option<(usize, i64, i32)>)>,
     pub screen: Window,
     pub clip: Clip,
     work: RECT,
@@ -114,6 +121,17 @@ pub struct Review {
     pub paused: bool,
     pub position: i64,
     start: i64,
+    speed: f64,
+    // 要保存的范围。
+    trim: (i64, i64),
+    // 正在拖动哪一枚裁剪三角。
+    pinching: i32,
+    marks: Vec<i64>,
+    // 鼠标在轨道上的位置。
+    over: Option<f32>,
+    // 开场与收场的快慢。
+    pace: f32,
+    ticked: i64,
     last_draw: i64,
     // 手动拨动时间时，法阵随之显现并转动。
     touched: i64,
@@ -121,6 +139,7 @@ pub struct Review {
     turn: f32,
     pull: f32,
     saving: Option<SaveTask>,
+    ticker: Option<Ticker>,
     tip: String,
     link: bool,
     expire: i64,
@@ -157,17 +176,22 @@ impl Review {
             w.shield(private);
         }
         let end = clip.duration();
-        let mut player = Player::new(&clip, device).map_err(decode_error)?;
+        let mode = crate::resident::rewind();
+        let pace = [1., 2.6, 3.][mode as usize];
+        let mut player = Player::new(&clip, device, (WORKLOAD as f64 / pace as f64) as u64).map_err(decode_error)?;
         player.render(&clip, end).map_err(decode_error)?;
         let stage = Stage::new(canvas.0 as isize, player.device(), 2, 2).map_err(decode_error)?;
         let mut r = Self {
             stage,
             player,
+            thumbs: None,
             _media: media,
             voice: Voice::new(&clip, glide),
             canvas,
             hud,
+            peek: None,
             screen,
+            marks: clip.changes(12),
             clip,
             work,
             rect: RECT::default(),
@@ -182,24 +206,35 @@ impl Review {
             paused: false,
             position: end,
             start: now(),
+            speed: 1.,
+            trim: (0, end),
+            pinching: 0,
+            over: None,
+            pace,
+            ticked: now(),
             last_draw: 0,
             touched: 0,
             aura: 0.,
             turn: 0.,
             pull: 0.,
             saving: None,
+            ticker: None,
             tip: String::new(),
             link: false,
             expire: 0,
         };
         r.geometry(POINT { x: (work.left + work.right) / 2, y: (work.top + work.bottom) / 2 })?;
-        r.phase = Phase::Opening(now());
-        r.draw()?;
+        if mode == 2 {
+            r.begin()?;
+        } else {
+            r.phase = Phase::Opening(now());
+            r.draw()?;
+        }
         r.screen.show();
         r.canvas.show();
         SetForegroundWindow(r.screen.0);
         SetFocus(r.screen.0);
-        SetTimer(r.screen.0, 1, 10, None);
+        r.ticker = Some(Ticker::start(r.screen.0));
         Ok(r)
     }
 
@@ -241,8 +276,8 @@ impl Review {
         let t = now();
         let (w, h) = ((self.rect.right - self.rect.left) as f32, (self.rect.bottom - self.rect.top) as f32);
         let mut scene = match self.phase {
-            Phase::Opening(at) => opening(seconds(t - at), w.min(h)),
-            Phase::Closing(at) => closing(seconds(t - at), w.min(h)),
+            Phase::Opening(at) => opening(seconds(t - at) * self.pace, w.min(h)),
+            Phase::Closing(at) => closing(seconds(t - at) * self.pace, w.min(h)),
             Phase::Playing => Scene { morph: 1., bloom: 0.9, shade: 1., rest: 1., ..Default::default() },
         };
         if self.phase == Phase::Playing {
@@ -257,7 +292,7 @@ impl Review {
         scene.scale = self.scale;
         scene.video = [m, m, w, h];
         let progress = match self.phase {
-            Phase::Opening(at) => rewound(seconds(t - at)).0,
+            Phase::Opening(at) => rewound(seconds(t - at) * self.pace).0,
             _ => 1.,
         };
         let pair = if scene.rest < 1. { self.player.moment(progress) } else { None };
@@ -271,10 +306,13 @@ impl Review {
     fn hud(&mut self) {
         self.last_draw = now();
         let alpha = match self.phase {
-            Phase::Opening(at) => ramp(seconds(self.last_draw - at), SETTLE - 0.3, SETTLE + 0.2),
+            Phase::Opening(at) => ramp(seconds(self.last_draw - at) * self.pace, SETTLE - 0.3, SETTLE + 0.2),
             Phase::Closing(at) => 1. - (seconds(self.last_draw - at) / 0.2).clamp(0., 1.),
             Phase::Playing => 1.,
         };
+        let total = self.clip.duration().max(1) as f32;
+        let part = |t: i64| t as f32 / total;
+        let marks: Vec<_> = self.marks.iter().map(|&t| part(t)).collect();
         let bar = Bar {
             position: self.position,
             total: self.clip.duration(),
@@ -284,6 +322,9 @@ impl Review {
             tip: &self.tip,
             link: self.link,
             alpha,
+            speed: self.speed,
+            trim: self.range(),
+            marks: &marks,
         };
         art::controls(&mut self.bar, self.scale, &bar);
         unsafe {
@@ -306,10 +347,10 @@ impl Review {
     fn sing(&self) {
         let (motion, fade) = match self.phase {
             Phase::Opening(at) => {
-                let t = |s: f32| at + (s * SECOND as f32) as i64;
+                let t = |s: f32| at + (s / self.pace * SECOND as f32) as i64;
                 (Motion::Rewind(t(REWIND), t(REWOUND)), 10)
             }
-            Phase::Playing if !self.paused && !self.scrubbing => (Motion::Forward(self.start), 10),
+            Phase::Playing if !self.paused && !self.scrubbing => (Motion::Forward(self.start, self.speed), 10),
             Phase::Playing => (Motion::Silent, 10),
             Phase::Closing(_) => (Motion::Silent, 400),
         };
@@ -327,7 +368,7 @@ impl Review {
             self.paused = true;
         }
         self.player.render(&self.clip, self.position).map_err(decode_error)?;
-        self.start = now() - self.position;
+        self.sync();
         self.sing();
         self.draw()?;
         self.hud();
@@ -351,7 +392,104 @@ impl Review {
             return self.begin();
         }
         self.paused = !self.paused;
-        self.jump(if self.position == self.clip.duration() { 0 } else { self.position })
+        // 停在末尾时再按播放，从头（或裁剪的起点）开始。
+        let end = self.position >= self.clip.duration() || self.trimmed() && self.position == self.trim.1;
+        self.jump(if end && !self.paused { self.trim.0 } else { self.position })
+    }
+    // 由当前位置和速度反推起始时刻。
+    fn sync(&mut self) {
+        self.start = now() - (self.position as f64 / self.speed) as i64;
+    }
+    fn trimmed(&self) -> bool {
+        self.trim != (0, self.clip.duration())
+    }
+    fn range(&self) -> (f32, f32) {
+        if !self.trimmed() {
+            return (0., 1.);
+        }
+        let total = self.clip.duration().max(1) as f32;
+        (self.trim.0 as f32 / total, self.trim.1 as f32 / total)
+    }
+    // 设定要保存的起点或终点，至少留下五分之一秒。
+    fn pinch(&mut self, which: i32, position: i64) {
+        const LEAST: i64 = SECOND / 5;
+        let total = self.clip.duration();
+        if total <= LEAST {
+            return;
+        }
+        if which == art::FROM {
+            self.trim.0 = position.clamp(0, self.trim.1 - LEAST);
+        } else {
+            self.trim.1 = position.clamp(self.trim.0 + LEAST, total);
+        }
+        self.hud();
+    }
+    fn faster(&mut self, step: i32, wrap: bool) {
+        let n = SPEEDS.len() as i32;
+        let i = SPEEDS.iter().position(|&s| s == self.speed).unwrap_or(2) as i32 + step;
+        let i = if wrap { i.rem_euclid(n) } else { i.clamp(0, n - 1) };
+        self.speed = SPEEDS[i as usize];
+        self.sync();
+        self.sing();
+        self.hud();
+    }
+    // 前后移动一帧，并停在那里。
+    fn step(&mut self, forward: bool) -> Ui<()> {
+        if let Phase::Opening(_) = self.phase {
+            self.begin()?;
+        }
+        self.paused = true;
+        let at = self.clip.start + self.position;
+        let frames = &self.clip.frames;
+        let n = frames.partition_point(|f| f.time <= at);
+        let target = if forward { frames.get(n) } else { n.checked_sub(2).and_then(|i| frames.get(i)) };
+        let Some(t) = target.map(|f| f.time - self.clip.start).filter(|t| *t >= 0) else { return Ok(()) };
+        self.jump(t)
+    }
+    fn copy(&mut self) -> Ui<()> {
+        if let Phase::Opening(_) = self.phase {
+            self.begin()?;
+        }
+        let shot = self.player.shot().map_err(decode_error)?;
+        let done = grab::copy_image(self.screen.0, &shot);
+        self.say(done.map_or_else(|e| e, |_| "已复制当前画面，可直接粘贴".into()), false, 3);
+        Ok(())
+    }
+    // 鼠标停在轨道上时，在上方显示那一刻的画面。
+    unsafe fn preview(&mut self) {
+        let wanted = self.over.filter(|_| self.phase == Phase::Playing && self.tip.is_empty());
+        let Some(x) = wanted else {
+            if let Some((w, _, shown)) = &mut self.peek {
+                if shown.take().is_some() {
+                    w.hide();
+                }
+            }
+            return;
+        };
+        let k = ((x - art::TRACK.0) / (art::TRACK.1 - art::TRACK.0)).clamp(0., 1.);
+        let at = (k as f64 * self.clip.duration() as f64) as i64;
+        let thumbs = self.thumbs.get_or_insert_with(|| Thumbs::new(self.clip.clone(), self.player.device().clone()));
+        let Some((key, shot)) = thumbs.at(&self.clip, at) else { return };
+        let mark = (key, at / SECOND, (x * self.scale) as i32);
+        if self.peek.is_none() {
+            let style = OVERLAY | WS_EX_TRANSPARENT;
+            let Ok(w) = Window::new(REVIEW, style, WS_POPUP, self.hud.0, RECT::default()) else { return };
+            w.shield(!crate::resident::visible());
+            self.peek = Some((w, Canvas::default(), None));
+        }
+        let Some((w, canvas, shown)) = &mut self.peek else { return };
+        if *shown == Some(mark) {
+            return;
+        }
+        let (tw, th) = art::thumbnail(canvas, self.scale, shot, &art::clock(at));
+        let mut r = RECT::default();
+        GetWindowRect(self.hud.0, &mut r);
+        let left = r.left + ((art::track_x(k) - tw * 0.5) * self.scale) as i32;
+        canvas.show(w.0, left, r.top + ((art::EDGE - th + 4.) * self.scale) as i32, 255);
+        if shown.is_none() {
+            w.show();
+        }
+        *shown = Some(mark);
     }
     fn close(&mut self) {
         if !matches!(self.phase, Phase::Closing(_)) {
@@ -374,22 +512,26 @@ impl Review {
         if self.saving.is_some() {
             return;
         }
-        self.saving = save_clip(self.clip.clone());
+        self.saving = save_clip(self.clip.clone().cut(self.trim.0, self.trim.1));
         self.say(if self.saving.is_some() { "正在保存…" } else { "无法启动保存，请重试" }.into(), false, 4);
     }
     fn tick(&mut self) -> Ui<bool> {
         let t = now();
+        // 以 1/64 秒为一拍，动画快慢与刷新率无关。
+        let elapsed = (t - self.ticked).clamp(0, SECOND / 10);
+        let beats = elapsed as f32 * 64. / SECOND as f32;
+        self.ticked = t;
         self.sing();
         match self.phase {
             Phase::Opening(at) => {
-                let s = seconds(t - at);
+                let s = seconds(t - at) * self.pace;
                 if s >= OPENED {
                     self.begin()?;
                     return Ok(false);
                 }
                 let progress = rewound(s).0;
                 if s < REWOUND {
-                    self.player.prepare(&self.clip, SECOND / 160).map_err(decode_error)?;
+                    self.player.prepare(&self.clip, (elapsed * 2 / 5).clamp(SECOND / 500, SECOND / 160)).map_err(decode_error)?;
                 } else {
                     // 倒流到头，换上起点的原始清晰度画面。
                     self.player.render(&self.clip, 0).map_err(decode_error)?;
@@ -402,7 +544,7 @@ impl Review {
                 return Ok(false);
             }
             Phase::Closing(at) => {
-                if seconds(t - at) >= CLOSED {
+                if seconds(t - at) * self.pace >= CLOSED {
                     return Ok(true);
                 }
                 self.draw()?;
@@ -412,6 +554,7 @@ impl Review {
             Phase::Playing => {}
         }
         let mut refresh = false;
+        unsafe { self.preview() };
         if self.saving.as_ref().is_some_and(SaveTask::is_finished) {
             if let Ok(Ok(complete)) = self.saving.take().unwrap().join() {
                 let place = folder().map(|f| f.display().to_string()).unwrap_or_default();
@@ -427,9 +570,11 @@ impl Review {
         }
         let mut changed = false;
         if !self.paused && !self.scrubbing {
-            self.position = (t - self.start).min(self.clip.duration());
+            // 裁剪过的片段播到终点就停，方便检查；从终点之后开始播放则不受限制。
+            let end = if self.position < self.trim.1 { self.trim.1 } else { self.clip.duration() };
+            self.position = (((t - self.start) as f64 * self.speed) as i64).clamp(0, end);
             changed = self.player.render(&self.clip, self.position).map_err(decode_error)?;
-            if self.position == self.clip.duration() {
+            if self.position == end {
                 self.paused = true;
                 refresh = true;
             }
@@ -439,8 +584,9 @@ impl Review {
         }
         let target = if self.touched != 0 && seconds(t - self.touched) < 0.35 { 1. } else { 0. };
         if self.aura > 0.004 || target > 0. {
-            self.aura += (target - self.aura) * if target > self.aura { 0.22 } else { 0.07 };
-            self.pull *= 0.94;
+            let rate: f32 = if target > self.aura { 0.78 } else { 0.93 };
+            self.aura += (target - self.aura) * (1. - rate.powf(beats));
+            self.pull *= 0.94f32.powf(beats);
             if target == 0. && self.aura < 0.01 {
                 self.aura = 0.;
             }
@@ -454,9 +600,28 @@ impl Review {
         }
         Ok(false)
     }
-    fn scrub(&mut self, x: f32) -> Ui<()> {
+    fn moment(&self, x: f32) -> i64 {
         let t = ((x - art::TRACK.0) / (art::TRACK.1 - art::TRACK.0)).clamp(0., 1.);
-        self.seek((t as f64 * self.clip.duration() as f64).round() as i64)
+        (t as f64 * self.clip.duration() as f64).round() as i64
+    }
+    fn scrub(&mut self, x: f32) -> Ui<()> {
+        self.over = Some(x);
+        self.seek(self.moment(x))
+    }
+    fn snap(&self, x: f32) -> i64 {
+        nearest(&self.marks, self.clip.duration(), x).unwrap_or_else(|| self.moment(x))
+    }
+    fn beat(&mut self) -> Ui<bool> {
+        let result = self.tick();
+        let calm = self.phase == Phase::Playing
+            && (self.paused || self.scrubbing)
+            && self.aura == 0.
+            && self.over.is_none()
+            && self.saving.is_none();
+        if let Some(t) = &self.ticker {
+            t.done(calm);
+        }
+        result
     }
     pub fn cursor_for(&self, w: HWND) -> Option<windows_sys::core::PCWSTR> {
         if w == self.hud.0 && self.hot != 0 {
@@ -470,7 +635,7 @@ impl Review {
     pub unsafe fn handle(&mut self, w: HWND, msg: u32, wp: usize, lp: isize) -> Ui<bool> {
         if let Phase::Closing(at) = self.phase {
             return match msg {
-                WM_TIMER => self.tick(),
+                TICK => self.beat(),
                 // 收场途中再点一下就直接结束；略过双击关闭按钮带来的第二下。
                 WM_LBUTTONDOWN => Ok(seconds(now() - at) > 0.5),
                 _ => Ok(false),
@@ -478,11 +643,11 @@ impl Review {
         }
         let x = (lp as i16) as f32 / self.scale;
         let y = ((lp >> 16) as i16) as f32 / self.scale;
-        let hit = art::bar_hit(x, y, !self.tip.is_empty(), self.link);
+        let hit = art::bar_hit(x, y, !self.tip.is_empty(), self.link, self.range());
         let opening = matches!(self.phase, Phase::Opening(_));
         match msg {
             WM_CLOSE | WM_RBUTTONUP => self.close(),
-            WM_TIMER => return self.tick(),
+            TICK => return self.beat(),
             // 切换到别的窗口时暂停，画面留在原处，不打断用户的工作。
             WM_ACTIVATE if w == self.screen.0 && (wp & 0xffff) as u32 == WA_INACTIVE => {
                 if !self.paused && !opening {
@@ -494,25 +659,43 @@ impl Review {
                 let notches = ((wp >> 16) as i16) as i64 / WHEEL_DELTA as i64;
                 self.seek(self.position - notches * SECOND)?;
             }
-            WM_KEYDOWN if (lp & (1 << 30)) == 0 || matches!(wp as u16, VK_LEFT | VK_RIGHT) => match wp as u16 {
+            WM_KEYDOWN if (lp & (1 << 30)) == 0 || matches!(wp as u16, VK_LEFT | VK_RIGHT | VK_OEM_COMMA | VK_OEM_PERIOD) => match wp as u16 {
                 VK_ESCAPE => self.close(),
                 VK_SPACE => self.pause()?,
                 VK_LEFT => self.seek(self.position - SECOND)?,
                 VK_RIGHT => self.seek(self.position + SECOND)?,
+                VK_OEM_COMMA => self.step(false)?,
+                VK_OEM_PERIOD => self.step(true)?,
+                VK_UP => self.faster(1, false),
+                VK_DOWN => self.faster(-1, false),
+                VK_C if GetKeyState(VK_CONTROL as _) < 0 => self.copy()?,
+                VK_I if !opening => self.pinch(art::FROM, self.position),
+                VK_O if !opening => self.pinch(art::TO, self.position),
+                VK_BACK if !opening => {
+                    self.trim = (0, self.clip.duration());
+                    self.hud();
+                }
                 VK_F => self.resize()?,
                 VK_S if GetKeyState(VK_CONTROL as _) < 0 => self.save(),
                 _ => {}
             },
             WM_LBUTTONDOWN if w == self.hud.0 => match hit {
-                4 => self.close(),
-                3 => self.save(),
-                6 => open_folder(),
+                art::SHUT => self.close(),
+                art::SAVE => self.save(),
+                art::SHOW => open_folder(),
                 _ if opening => self.begin()?,
-                1 => self.pause()?,
-                2 => {
+                art::PLAY => self.pause()?,
+                art::SPEED => self.faster(1, true),
+                art::COPY => self.copy()?,
+                art::FROM | art::TO => {
+                    self.pinching = hit;
+                    SetCapture(w);
+                }
+                art::SCRUB => {
                     self.scrubbing = true;
                     SetCapture(w);
-                    self.scrub(x)?;
+                    self.over = Some(x);
+                    self.seek(self.snap(x))?;
                 }
                 _ => {}
             },
@@ -523,9 +706,20 @@ impl Review {
                 SetCapture(w);
             }
             WM_LBUTTONUP if self.scrubbing => {
+                let moved = self.moved;
                 self.scrubbing = false;
                 ReleaseCapture();
-                self.scrub(x)?;
+                // 没有拖动时保留按下时吸附到的位置。
+                if moved {
+                    self.scrub(x)?;
+                }
+                self.moved = false;
+                self.sync();
+                self.sing();
+            }
+            WM_LBUTTONUP if self.pinching != 0 => {
+                self.pinching = 0;
+                ReleaseCapture();
             }
             WM_LBUTTONUP if self.press.is_some() => {
                 // 没有拖动就是单击：开场时跳过，播放时暂停或继续。
@@ -540,9 +734,10 @@ impl Review {
             WM_CAPTURECHANGED => {
                 if self.scrubbing {
                     self.scrubbing = false;
-                    self.start = now() - self.position;
+                    self.sync();
                 }
                 self.press = None;
+                self.pinching = 0;
                 self.moved = false;
             }
             WM_MOUSEMOVE if self.press.is_some() => {
@@ -559,21 +754,42 @@ impl Review {
             }
             WM_MOUSEMOVE if w == self.hud.0 => {
                 if self.scrubbing {
-                    self.scrub(x)?;
-                } else if self.hot != hit {
-                    track(w);
-                    self.hot = hit;
-                    self.hud();
+                    // 手指轻微抖动不算拖动，否则吸附的位置会丢失。
+                    if self.moved || self.over.is_none_or(|from| (from - x).abs() > 2.) {
+                        self.moved = true;
+                        self.scrub(x)?;
+                    }
+                } else if self.pinching != 0 {
+                    // 拖动裁剪点时，画面跟着显示那一刻。
+                    let at = self.moment(x);
+                    self.paused = true;
+                    self.over = Some(x);
+                    self.pinch(self.pinching, at);
+                    self.jump(if self.pinching == art::FROM { self.trim.0 } else { self.trim.1 })?;
+                } else {
+                    let on = matches!(hit, art::SCRUB | art::FROM | art::TO) && !opening;
+                    self.over = on.then_some(x);
+                    if self.hot != hit {
+                        track(w);
+                        self.hot = hit;
+                        self.hud();
+                    }
                 }
             }
-            WM_MOUSELEAVE if self.hot != 0 => {
+            WM_MOUSELEAVE if self.hot != 0 || self.over.is_some() => {
                 self.hot = 0;
+                self.over = None;
                 self.hud();
             }
             _ => {}
         }
         Ok(false)
     }
+}
+// 点在变化标记附近时，返回那一刻，画面正好落在变化发生的位置。
+fn nearest(marks: &[i64], total: i64, x: f32) -> Option<i64> {
+    let gap = |t: i64| (art::track_x(t as f32 / total.max(1) as f32) - x).abs();
+    marks.iter().copied().min_by(|&a, &b| gap(a).total_cmp(&gap(b))).filter(|&t| gap(t) < 5.)
 }
 fn save_warning(result: std::thread::Result<std::io::Result<bool>>) -> Option<&'static str> {
     match result {
@@ -585,7 +801,10 @@ fn save_warning(result: std::thread::Result<std::io::Result<bool>>) -> Option<&'
 impl Drop for Review {
     fn drop(&mut self) {
         unsafe {
-            KillTimer(self.screen.0, 1);
+            // 先停下通知和后台解码，再收起窗口。
+            self.ticker = None;
+            self.thumbs = None;
+            self.peek = None;
             self.hud.hide();
             self.canvas.hide();
             self.screen.hide();
@@ -603,6 +822,17 @@ mod tests {
     use super::*;
     use crate::{gpu::Device, stage::Picture};
 
+    #[test]
+    fn clicking_near_a_mark_lands_on_it() {
+        let marks = [2 * SECOND, 21 * SECOND / 10, 8 * SECOND];
+        let x = |t: i64| art::track_x(t as f32 / (10 * SECOND) as f32);
+        for shift in [-4., 0., 4.] {
+            assert_eq!(nearest(&marks, 10 * SECOND, x(marks[2]) + shift), Some(marks[2]));
+        }
+        assert_eq!(nearest(&marks, 10 * SECOND, x(marks[1]) + 1.), Some(marks[1]));
+        assert_eq!(nearest(&marks, 10 * SECOND, x(marks[2]) + 6.), None);
+        assert_eq!(nearest(&[], 10 * SECOND, 200.), None);
+    }
     #[test]
     fn closing_during_save_reports_lost_audio() {
         assert!(save_warning(Ok(Ok(true))).is_none());

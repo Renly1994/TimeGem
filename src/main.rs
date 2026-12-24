@@ -5,13 +5,16 @@ mod audio;
 mod capture;
 mod codec;
 mod gpu;
+mod grab;
 mod hotkey;
 mod mp4;
 mod paint;
 mod panel;
 mod play;
+mod recut;
 mod resident;
 mod review;
+mod skin;
 mod stage;
 mod update;
 mod video;
@@ -48,9 +51,7 @@ unsafe extern "system" fn dispatch(w: HWND, msg: u32, wp: usize, lp: isize) -> i
             INTERRUPT.set(Some(action));
         }
         PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0);
-        if msg != WM_DISPLAYCHANGE {
-            return 1;
-        }
+        return 1;
     }
     let result = UI.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else { return None };
@@ -130,7 +131,7 @@ fn encode(id: u32, s: Settings) -> String {
         pt.x,
         pt.y,
         s.profile.seconds,
-        s.profile.eco as u8,
+        s.profile.quality,
         s.dock
     )
 }
@@ -140,17 +141,12 @@ fn decode(line: &str) -> Option<(u32, Settings)> {
     let monitor = it.next()?.parse().ok()?;
     let point = Some(POINT { x: it.next()?.parse().ok()?, y: it.next()?.parse().ok()? });
     let seconds = it.next()?.parse().ok()?;
-    let flag = |value: &str| match value {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    };
-    let eco = flag(it.next()?)?;
+    let quality = it.next()?.parse().ok()?;
     let dock = it.next()?.parse().ok()?;
-    if monitor == 0 || !matches!(seconds, 60 | 300 | 600) || dock > 2 || it.next().is_some() {
+    if monitor == 0 || !matches!(seconds, 60 | 300 | 600) || dock > 2 || quality > video::SHARP || it.next().is_some() {
         return None;
     }
-    Some((id, Settings { point, monitor, profile: video::Profile { eco, seconds }, dock }))
+    Some((id, Settings { point, monitor, profile: video::Profile { quality, seconds }, dock }))
 }
 
 // 录制进程结束的原因：0 为停止录制，回到待机。
@@ -326,18 +322,18 @@ mod tests {
         let s = Settings {
             point: Some(POINT { x: -2180, y: 91 }),
             monitor: 65539,
-            profile: video::Profile { seconds: 600, eco: true },
+            profile: video::Profile { seconds: 600, quality: video::SHARP },
             dock: 2,
         };
         let (id, read) = decode(&encode(306, s)).unwrap();
         assert_eq!(id, 306);
         assert_eq!(read.point.unwrap().x, -2180);
         assert_eq!(read.profile.seconds, 600);
-        assert!(read.profile.eco && read.dock == 2);
+        assert!(read.profile.quality == video::SHARP && read.dock == 2);
     }
     #[test]
     fn rejects_incomplete_or_invalid_session() {
-        for v in ["", "1 0 120 400 60 0 0", "1 42 1024 90 200 0 1", "0 33 100 47 60 2 0", "1 11 0 0 300 0 3", "1 11 0 0 300 0", "1 11 0 0 300 0 1 1"] {
+        for v in ["", "1 0 120 400 60 0 0", "1 42 1024 90 200 0 1", "1 33 100 47 60 4 0", "1 11 0 0 300 0 3", "1 11 0 0 300 0", "1 11 0 0 300 0 1 1"] {
             assert!(decode(v).is_none());
         }
     }

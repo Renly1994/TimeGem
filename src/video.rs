@@ -24,38 +24,62 @@ pub fn now() -> i64 {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Profile {
-    pub eco: bool,
+    // 编号写入设置，只能追加，不能改动已有的含义。
+    pub quality: u8,
     pub seconds: u32,
 }
+pub const STANDARD: u8 = 0;
+pub const ECO: u8 = 1;
+pub const SMOOTH: u8 = 2;
+pub const SHARP: u8 = 3;
 
 impl Default for Profile {
     fn default() -> Self {
-        Self { eco: false, seconds: 60 }
+        Self { quality: STANDARD, seconds: 60 }
     }
 }
 impl Profile {
     pub fn fps(self) -> u32 {
-        if self.eco {
-            20
-        } else {
-            30
+        match self.quality {
+            ECO => 20,
+            SMOOTH | SHARP => 60,
+            _ => 30,
         }
     }
     pub fn bitrate(self) -> u32 {
-        if self.eco {
-            2_000_000
-        } else if self.seconds > 60 {
-            3_000_000
-        } else {
-            4_000_000
+        match self.quality {
+            ECO => 2_000_000,
+            SMOOTH => 8_000_000,
+            SHARP => 14_000_000,
+            _ if self.seconds > 60 => 3_000_000,
+            _ => 4_000_000,
         }
     }
+    // 画面一直很复杂时，画面与声音缓存大约占用的字节数。
+    pub fn estimate(self) -> usize {
+        self.seconds as usize * (self.bitrate() as usize / 8 + 24_000)
+    }
+    // 缓存的安全上限，留出码率波动的余量，但不超过物理内存的三分之一。
+    fn limit(self) -> usize {
+        let floor = if self.seconds <= 60 { 64 } else { 288 } << 20;
+        (self.estimate() * 7 / 5 + (16 << 20)).max(floor).min(memory() / 3)
+    }
     pub fn size(self, w: u32, h: u32) -> (u32, u32) {
-        let edge = if self.eco { 720. } else { 1080. };
+        let edge = match self.quality {
+            ECO => 720.,
+            SHARP => 1440.,
+            _ => 1080.,
+        };
         let ratio = (edge / w.min(h) as f64).min(edge * 16. / 9. / w.max(h) as f64).min(1.);
         let fit = |v: u32| (((v as f64 * ratio + 1.) as u32) & !1).max(2);
         (fit(w), fit(h))
     }
+}
+
+fn memory() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 4 << 30 } else { m.ullTotalPhys as usize }
 }
 
 #[derive(Clone)]
@@ -70,6 +94,7 @@ pub struct Clip {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub profile: Profile,
     pub start: i64,
     pub end: i64,
     pub header: Arc<[u8]>,
@@ -90,6 +115,24 @@ impl Clip {
             return self;
         }
         self.start = self.start.max(self.end - seconds as i64 * SECOND);
+        self.align();
+        self
+    }
+    // 只留下从 from 到 to 的一段，两者都以片段起点为零。
+    pub fn cut(mut self, from: i64, to: i64) -> Self {
+        let from = from.clamp(0, self.duration());
+        let to = to.clamp(from, self.duration());
+        if self.frames.is_empty() || (from, to) == (0, self.duration()) {
+            return self;
+        }
+        self.end = self.start + to;
+        self.start += from;
+        let n = self.frames.partition_point(|f| f.time < self.end).max(1);
+        self.frames.truncate(n);
+        self.align();
+        self
+    }
+    fn align(&mut self) {
         self.frames.drain(..self.key_before(self.start));
         let n = self.frames.partition_point(|f| f.time <= self.start);
         if n > 0 {
@@ -99,13 +142,44 @@ impl Clip {
             }
         }
         self.sound.trim(self.start);
-        self
+    }
+    // 画面突然变化的时刻（弹窗、切换窗口、转场）。变化越大，压缩包越大，因此不必解码。
+    pub fn changes(&self, most: usize) -> Vec<i64> {
+        const WINDOW: usize = 30;
+        let mut recent: VecDeque<usize> = VecDeque::new();
+        let mut found: Vec<(i64, f32)> = Vec::new();
+        for f in self.frames.iter().filter(|f| !f.key) {
+            let size = f.data.len();
+            if recent.len() >= 5 && f.time > self.start {
+                let mut sorted: Vec<_> = recent.iter().copied().collect();
+                sorted.sort_unstable();
+                let usual = sorted[sorted.len() / 2].max(1500);
+                let ratio = size as f32 / usual as f32;
+                if ratio > 6. {
+                    let at = f.time - self.start;
+                    match found.last_mut() {
+                        // 一次变化常常连着几帧都大，只记最早的时刻。
+                        Some((t, r)) if at - *t < SECOND * 3 / 2 => *r = r.max(ratio),
+                        _ => found.push((at, ratio)),
+                    }
+                }
+            }
+            recent.push_back(size);
+            if recent.len() > WINDOW {
+                recent.pop_front();
+            }
+        }
+        found.sort_by(|a, b| b.1.total_cmp(&a.1));
+        found.truncate(most);
+        let mut out: Vec<_> = found.into_iter().map(|f| f.0).collect();
+        out.sort_unstable();
+        out
     }
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct Meter {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub bytes: usize,
     pub available: i64,
     pub frames: u64,
@@ -131,7 +205,7 @@ impl Buffer {
             header: Arc::from([]),
             count: 0,
             bytes: 0,
-            limit: (if profile.seconds <= 60 { 64 } else { 288 }) << 20,
+            limit: profile.limit(),
         }
     }
     pub fn push(&mut self, time: i64, mut key: bool, data: Arc<[u8]>) -> bool {
@@ -193,6 +267,7 @@ impl Buffer {
         // 桌面长时间静止时不会收到新帧，也要淘汰过期数据。
         self.expire(t);
         Meter {
+            #[cfg(test)]
             bytes: self.bytes,
             frames: self.count,
             available: self
@@ -206,6 +281,7 @@ impl Buffer {
             width: self.width,
             height: self.height,
             fps: self.profile.fps(),
+            profile: self.profile,
             start: t - self.meter(t).available,
             end: t,
             header: self.header.clone(),
@@ -213,6 +289,94 @@ impl Buffer {
             sound: Track::default(),
         }
     }
+}
+
+// 序列参数中决定能否解码的部分，不含附加的显示与码流描述。
+// 编码器换了码率控制方式后，只有附加描述会变，两段视频仍可共用一份参数。
+fn essence(sps: &[u8]) -> Option<Vec<u32>> {
+    let mut raw = Vec::with_capacity(sps.len());
+    let mut zeros = 0;
+    for &b in sps.get(1..)? {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        raw.push(b);
+    }
+    let mut at = 0usize;
+    let mut bit = || {
+        let v = raw.get(at / 8).map(|b| (b >> (7 - at % 8)) as u32 & 1);
+        at += 1;
+        v
+    };
+    let mut out = Vec::new();
+    for _ in 0..24 {
+        out.push(bit()?);
+    }
+    let profile = out[..8].iter().fold(0, |a, b| a << 1 | b);
+    fn golomb(bit: &mut impl FnMut() -> Option<u32>) -> Option<u32> {
+        let mut n = 0;
+        while bit()? == 0 {
+            n += 1;
+            if n > 31 {
+                return None;
+            }
+        }
+        let mut v = 1u32;
+        for _ in 0..n {
+            v = v << 1 | bit()?;
+        }
+        Some(v - 1)
+    }
+    out.push(golomb(&mut bit)?);
+    if matches!(profile, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
+        let chroma = golomb(&mut bit)?;
+        out.push(chroma);
+        if chroma == 3 {
+            out.push(bit()?);
+        }
+        out.push(golomb(&mut bit)?);
+        out.push(golomb(&mut bit)?);
+        out.push(bit()?);
+        // 自定义量化矩阵很少见，遇到就不冒险拼接。
+        if bit()? != 0 {
+            return None;
+        }
+    }
+    out.push(golomb(&mut bit)?);
+    let order = golomb(&mut bit)?;
+    out.push(order);
+    match order {
+        0 => out.push(golomb(&mut bit)?),
+        2 => {}
+        _ => return None,
+    }
+    out.push(golomb(&mut bit)?);
+    out.push(bit()?);
+    out.push(golomb(&mut bit)?);
+    out.push(golomb(&mut bit)?);
+    let frame = bit()?;
+    out.push(frame);
+    if frame == 0 {
+        out.push(bit()?);
+    }
+    out.push(bit()?);
+    let crop = bit()?;
+    out.push(crop);
+    if crop != 0 {
+        for _ in 0..4 {
+            out.push(golomb(&mut bit)?);
+        }
+    }
+    Some(out)
+}
+// 两份片头参数能否用于同一条视频轨道。
+pub fn compatible(a: &[u8], b: &[u8]) -> bool {
+    let find = |data: &[u8], id: u8| nals(data).find(|n| n[0] & 31 == id).map(<[u8]>::to_vec);
+    let (Some(p), Some(q)) = (find(a, 8), find(b, 8)) else { return false };
+    let (Some(s), Some(t)) = (find(a, 7), find(b, 7)) else { return false };
+    p == q && (s == t || essence(&s).is_some_and(|e| Some(e) == essence(&t)))
 }
 
 // 硬件编码器的 Annex B 数据在每个单元前可能有三或四个起始字节。
@@ -306,6 +470,40 @@ mod tests {
         assert!(b.bytes <= 15);
     }
     #[test]
+    fn cut_keeps_only_the_chosen_range() {
+        let frames = (0..40).map(|i| Frame { time: i * SECOND / 4, key: i % 4 == 0, data: packet(i % 4 == 0) }).collect();
+        let clip = Clip { end: 10 * SECOND, frames, ..Default::default() };
+        let part = clip.clone().cut(SECOND * 5 / 2, 6 * SECOND);
+        assert_eq!((part.start, part.end), (SECOND * 5 / 2, 6 * SECOND));
+        assert_eq!(part.frames[0].time, 2 * SECOND);
+        assert!(part.frames[0].key && part.frames.last().unwrap().time < part.end);
+        assert_eq!(clip.clone().cut(0, 10 * SECOND).frames.len(), 40);
+        assert_eq!(clip.cut(9 * SECOND, 2 * SECOND).duration(), 0);
+    }
+    #[test]
+    fn sudden_changes_are_found_without_decoding() {
+        let frame = |i: i64| {
+            let n = if i == 100 || i == 101 { 60_000 } else if i == 200 { 30_000 } else { 900 };
+            Frame { time: i * SECOND / 30, key: i % 30 == 0, data: vec![1; if i % 30 == 0 { 90_000 } else { n }].into() }
+        };
+        let clip = Clip { end: 10 * SECOND, frames: (0..300).map(frame).collect(), ..Default::default() };
+        assert_eq!(clip.changes(12), vec![100 * SECOND / 30, 200 * SECOND / 30]);
+        assert_eq!(clip.changes(1), vec![100 * SECOND / 30]);
+    }
+    #[test]
+    fn only_descriptive_parameters_may_differ() {
+        let sps: [&[u8]; 2] = [
+            &[0x27, 0x64, 0, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 1, 0x13, 0xf2, 0xe0, 0x22, 0, 0, 3, 0, 2, 0, 0, 3, 0, 0xf1, 0xd0, 0x80],
+            &[0x27, 0x64, 0, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 1, 0x13, 0xf2, 0xe0, 0x22, 0, 0, 3, 0, 2, 0, 0, 3, 0, 0xf1, 0x1b, 0x43],
+        ];
+        let header = |s: &[u8], p: u8| [&[0, 0, 0, 1], s, &[0, 0, 0, 1, 0x28, p, 0x3c, 0xb0]].concat();
+        assert!(compatible(&header(sps[0], 0xee), &header(sps[1], 0xee)));
+        assert!(!compatible(&header(sps[0], 0xee), &header(sps[1], 0xef)));
+        let mut wide = sps[0].to_vec();
+        wide[7] = 0x34;
+        assert!(!compatible(&header(sps[0], 0xee), &header(&wide, 0xee)));
+    }
+    #[test]
     fn mixed_prefixes() {
         let bytes = [0, 0, 0, 1, 103, 66, 1, 0, 0, 3, 1, 0, 0, 1, 104, 23, 0, 0, 0, 1, 101, 107];
         let parts: Vec<_> = nals(&bytes).collect();
@@ -325,5 +523,7 @@ mod tests {
         assert_eq!(full.size(2560, 1600), (1728, 1080));
         assert_eq!(full.size(2160, 3840), (1080, 1920));
         assert_eq!(full.size(3840, 2160), (1920, 1080));
+        assert_eq!(Profile { quality: SHARP, ..full }.size(3840, 2160), (2560, 1440));
+        assert_eq!(Profile { quality: SHARP, ..full }.size(1920, 1080), (1920, 1080));
     }
 }

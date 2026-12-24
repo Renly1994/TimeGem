@@ -28,6 +28,7 @@ const BACKUP: PCWSTR = w!("Backup");
 const CHECKED: PCWSTR = w!("Checked");
 const SEEN: PCWSTR = w!("Seen");
 const VISIBLE: PCWSTR = w!("Visible");
+const REWIND: PCWSTR = w!("Rewind");
 // 设置格式的版本。旧版本的记录不再读取，重新走一次首次设置。
 const VERSION: u32 = 2;
 
@@ -201,6 +202,13 @@ pub fn sound() -> bool {
 pub fn set_sound(on: bool) -> io::Result<()> {
     write(OPTIONS, SOUND, if on { "1" } else { "0" })
 }
+// 打开回看时的倒流动画：0 完整，1 快速，2 直接播放。
+pub fn rewind() -> u8 {
+    read(OPTIONS, REWIND).and_then(|s| s.parse().ok()).filter(|n| *n <= 2).unwrap_or(0)
+}
+pub fn set_rewind(mode: u8) -> io::Result<()> {
+    write(OPTIONS, REWIND, &mode.to_string())
+}
 // 是否自动检查并下载新版本，默认开启。
 pub fn update() -> bool {
     read(OPTIONS, UPDATE).as_deref() != Some("0")
@@ -336,7 +344,6 @@ impl Gate {
             }
             (WM_QUERYENDSESSION, _) => self.ending = true,
             (WM_ENDSESSION, 0) => self.ending = false,
-            (WM_DISPLAYCHANGE, _) => return true,
             _ => return false,
         }
         *self != previous

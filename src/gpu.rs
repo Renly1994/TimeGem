@@ -18,6 +18,18 @@ pub fn require<T>(v: Option<T>) -> Result<T> {
     v.ok_or_else(|| Error::from_hresult(E_FAIL))
 }
 
+// 保持比例居中放置。只差一两个像素是尺寸取整造成的，直接铺满。
+fn fit(src: (u32, u32), dst: (u32, u32)) -> RECT {
+    let k = (dst.0 as f64 / src.0 as f64).min(dst.1 as f64 / src.1 as f64);
+    let size = |s: u32, d: u32| {
+        let v = (s as f64 * k).round() as u32;
+        if v + 4 >= d { d } else { v & !1 }
+    };
+    let (w, h) = (size(src.0, dst.0), size(src.1, dst.1));
+    let (x, y) = ((dst.0 - w) / 2 & !1, (dst.1 - h) / 2 & !1);
+    RECT { left: x as i32, top: y as i32, right: (x + w) as i32, bottom: (y + h) as i32 }
+}
+
 pub struct Device {
     pub d3d: ID3D11Device,
     pub ctx: ID3D11DeviceContext,
@@ -84,7 +96,11 @@ impl Device {
         c.VideoProcessorSetStreamFrameFormat(&proc, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         c.VideoProcessorSetStreamAutoProcessingMode(&proc, 0, false);
         c.VideoProcessorSetStreamSourceRect(&proc, 0, true, Some(&rect(src)));
-        c.VideoProcessorSetStreamDestRect(&proc, 0, true, Some(&rect(dst)));
+        c.VideoProcessorSetStreamDestRect(&proc, 0, true, Some(&fit(src, dst)));
+        let black = D3D11_VIDEO_COLOR {
+            Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0., G: 0., B: 0., A: 1. } },
+        };
+        c.VideoProcessorSetOutputBackgroundColor(&proc, false, &black);
         // 第 2 位选择 BT.709，第 4 至 5 位指定全范围 RGB 与视频范围 NV12。
         let cs =
             |full: bool| D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 4 | if full { 2 << 4 } else { 1 << 4 } };
@@ -173,5 +189,21 @@ impl Surface {
         sample.SetSampleTime(t)?;
         sample.SetSampleDuration(duration)?;
         Ok(sample)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn other_shapes_are_centred_without_stretching() {
+        let at = |s, d| {
+            let r = fit(s, d);
+            (r.left, r.top, r.right, r.bottom)
+        };
+        assert_eq!(at((3840, 2160), (1920, 1080)), (0, 0, 1920, 1080));
+        assert_eq!(at((2560, 1600), (1728, 1080)), (0, 0, 1728, 1080));
+        assert_eq!(at((1024, 768), (1920, 1080)), (240, 0, 1680, 1080));
+        assert_eq!(at((1920, 1080), (1728, 1080)), (0, 54, 1728, 1026));
     }
 }
