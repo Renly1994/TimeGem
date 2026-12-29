@@ -4,6 +4,7 @@ mod art;
 mod audio;
 mod capture;
 mod codec;
+mod desktop;
 mod gpu;
 mod grab;
 mod hotkey;

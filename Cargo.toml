@@ -1,6 +1,6 @@
 [package]
 name = "timegem"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 authors = ["小唐的Token（Renly1994）"]
 description = "时间宝石，支持系统声音和 MP4 保存的 Windows 桌面回录工具。"
@@ -12,14 +12,12 @@ publish = false
 image-webp = "0.2.4"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
-    "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
-    "Security_Authorization_AppCapabilityAccess",
     "Win32_Foundation", "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi_Common", "Win32_Media_MediaFoundation", "Win32_Media_Audio",
     "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant",
     "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common",
-    "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+    "Win32_System_WinRT",
 ] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus",

@@ -85,16 +85,14 @@ unsafe fn codec_value(api: &Option<ICodecAPI>, key: &GUID, v: u32, flag: bool) -
 
 #[derive(Debug)]
 pub enum Signal {
-    Frame,
     // 编码器的通知带有编号。中途换过编码器后，旧编码器迟到的通知不再理会。
     Need(u32),
     Output(u32),
-    Closed,
     Stop,
     Fault(u32, HRESULT),
 }
 
-// 编码器通知与新画面共用一条等待队列。没有新画面时整个采集线程休眠。
+// 采集线程等待编码器接收输入时，仍能立即响应停止通知。
 #[implement(IMFAsyncCallback)]
 struct Callback {
     src: IMFMediaEventGenerator,

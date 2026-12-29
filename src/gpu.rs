@@ -1,16 +1,14 @@
 use std::mem::ManuallyDrop;
 use windows::{
     core::{Error, Interface, Result},
-    Graphics::DirectX::Direct3D11::IDirect3DDevice,
     Win32::{
         Foundation::{E_FAIL, HMODULE, RECT},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN},
             Direct3D11::*,
-            Dxgi::{Common::*, IDXGIDevice},
+            Dxgi::{Common::*, IDXGIAdapter},
         },
         Media::MediaFoundation::*,
-        System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice,
     },
 };
 
@@ -40,10 +38,13 @@ pub struct Device {
 
 impl Device {
     pub unsafe fn new() -> Result<Self> {
+        Self::create(None)
+    }
+    pub unsafe fn create(adapter: Option<&IDXGIAdapter>) -> Result<Self> {
         let mut device = None;
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter,
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             None,
@@ -66,10 +67,6 @@ impl Device {
         let video = d3d.cast()?;
         let proc_ctx = ctx.cast()?;
         Ok(Self { d3d, ctx, manager, video, proc_ctx })
-    }
-    pub unsafe fn capture_device(&self) -> Result<IDirect3DDevice> {
-        let dx: IDXGIDevice = self.d3d.cast()?;
-        CreateDirect3D11DeviceFromDXGIDevice(&dx)?.cast()
     }
     pub unsafe fn processor(
         &self,

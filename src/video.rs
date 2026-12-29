@@ -5,16 +5,20 @@ use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerf
 pub const SECOND: i64 = 10_000_000;
 
 pub fn now() -> i64 {
+    let mut t = 0;
+    unsafe {
+        QueryPerformanceCounter(&mut t);
+    }
+    from_qpc(t)
+}
+
+pub fn from_qpc(t: i64) -> i64 {
     static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let freq = *FREQ.get_or_init(|| unsafe {
         let mut f = 0;
         QueryPerformanceFrequency(&mut f);
         f
     });
-    let mut t = 0;
-    unsafe {
-        QueryPerformanceCounter(&mut t);
-    }
     if freq == SECOND {
         t
     } else {
